@@ -155,7 +155,7 @@ def report(base, same_count=False):
     if imported:
         lines += ['Baseline: '+str(Path(base).resolve()/'baseline-source'),
                   'Baseline keeps its original hardware provenance; TTFT may come from a different server.']
-    elif any(case.startswith('tree-prophetkv-') for case in data):
+    elif 'nocache' not in data and any(case.startswith('tree-prophetkv-') for case in data):
         lines.append('No baseline-source/ found: reporting tree methods only.')
     fmt = lambda value: 'N/A' if value is None else f'{value:.3f}'
     for scope, table in tables.items():

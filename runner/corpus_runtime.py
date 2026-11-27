@@ -70,8 +70,10 @@ class Engine:
                    protocol.get('hardware_profile','server'),tp=self.tp)
         self.tree_cached = protocol.get('schema') == 'tree-prophetkv-thinking-collection-v1'
         if self.tree_cached:
-            if not self.cached:
+            if not self.cached and 'baseline' not in protocol.get('phase_order', ()):
                 raise ValueError('Tree collection runs only cached answers')
+            self.tree_cached = self.cached
+        if self.tree_cached:
             from runner.tree_collection import configure_engine
             configure_engine(cfg, self.cache, protocol)
         if self.cached:
@@ -119,6 +121,13 @@ class Engine:
         if file_hash(Path(self.protocol['prepared'])/row['prepared'])!=row['sha256']:raise ValueError('Input changed')
         if self.sample['model_config_sha256']!=file_hash(Path(self.protocol['model'])/'config.json'):
             raise ValueError('Prepared model mismatch')
+        from runner.output_budget import GREEDY_PROTOCOL, greedy_policy
+        if self.protocol.get('generation_protocol') == GREEDY_PROTOCOL:
+            from runner.thinking_budget import KEY
+            effective = greedy_policy(self.sample[KEY])
+            if effective != row[KEY]:
+                raise ValueError('Runtime generation policy differs from adopted row')
+            self.sample = dict(self.sample, max_output_tokens=effective['output_reserve'], **{KEY: effective})
         start=time.perf_counter()
         if self.cached:
             if getattr(self, 'tree_cached', False):
@@ -280,8 +289,8 @@ class Engine:
         if 'scored_text' in metrics:
             record['timings']['first_answer_content_seconds']=(routing_time+output.first_answer_content_seconds
                 if output.first_answer_content_seconds is not None else None)
-            from runner.output_budget import PROTOCOL as TOTAL
-            record['output_cap_reached']=(metrics['answer_cap_reached'] if self.sample['ruler_thinking_budget']['protocol'] == TOTAL
+            from runner.output_budget import TOTAL_PROTOCOLS
+            record['output_cap_reached']=(metrics['answer_cap_reached'] if self.sample['ruler_thinking_budget']['protocol'] in TOTAL_PROTOCOLS
                 else metrics['thinking_cap_reached'] or metrics['answer_cap_reached'])
             from runner.thinking_budget import KEY, validate_thinking_outcome
             validate_thinking_outcome(dict(record,ttft_seconds=record['timings']['ttft_seconds'],

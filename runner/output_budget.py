@@ -6,6 +6,17 @@ RULER_PROTOCOL = 'nvidia-ruler-c3f5e3b-qwen3-thinking-v2'
 LONGBENCH_PROTOCOL = 'longbench-v2-qwen3-thinking-v2'
 THINKING_CAP = 15000
 OUTPUT_CAP = 16384
+GREEDY_PROTOCOL = 'qwen3-thinking-2048-total3000-greedy-v1'
+GREEDY_THINKING_CAP = 2048
+GREEDY_OUTPUT_CAP = 3000
+TOTAL_PROTOCOLS = (PROTOCOL, GREEDY_PROTOCOL)
+
+
+def greedy_policy(prepared):
+    if validate_policy(prepared)['protocol'] != PROTOCOL:
+        raise ValueError('Expected original collection v3 prepared policy')
+    return validate_policy(dict(prepared, protocol=GREEDY_PROTOCOL, thinking_cap=GREEDY_THINKING_CAP,
+                                output_reserve=GREEDY_OUTPUT_CAP, sampling=dict(prepared['sampling'], temperature=0.0)))
 
 
 def make_policy(tokenizer, prefix='', opening_in_prompt=False):
@@ -27,11 +38,16 @@ def make_policy(tokenizer, prefix='', opening_in_prompt=False):
 
 def validate_policy(p):
     from runner.thinking_budget import SAMPLING
-    if (p.get('protocol') != PROTOCOL or p.get('thinking_cap') != THINKING_CAP
-            or type(p.get('thinking_cap')) is not int or p.get('output_reserve') != OUTPUT_CAP
+    greedy = p.get('protocol') == GREEDY_PROTOCOL
+    cap, reserve = (GREEDY_THINKING_CAP, GREEDY_OUTPUT_CAP) if greedy else (THINKING_CAP, OUTPUT_CAP)
+    sampling = {k: v for k, v in SAMPLING.items() if k != 'seed'}
+    if greedy:
+        sampling['temperature'] = 0.0
+    if (p.get('protocol') not in TOTAL_PROTOCOLS or p.get('thinking_cap') != cap
+            or type(p.get('thinking_cap')) is not int or p.get('output_reserve') != reserve
             or type(p.get('output_reserve')) is not int or 'answer_cap' in p
             or type(p.get('opening_in_prompt')) is not bool
-            or p.get('sampling') != {k: v for k, v in SAMPLING.items() if k != 'seed'}
+            or p.get('sampling') != sampling
             or p.get('seed_source') != 'answer-record-seed'):
         raise ValueError('Invalid total output budget protocol')
     for key in ('eos_ids', 'control_ids', 'transition_ids', 'prefix_ids'):
@@ -44,7 +60,7 @@ def validate_policy(p):
             or not {p['open_id'], p['close_id'], *p['eos_ids']} <= controls
             or {p['open_id'], p['close_id']} & set(p['eos_ids'])
             or controls & set(p['transition_ids'] + p['prefix_ids'])
-            or THINKING_CAP + 2 + len(p['transition_ids']) + len(p['prefix_ids']) >= OUTPUT_CAP):
+            or cap + 2 + len(p['transition_ids']) + len(p['prefix_ids']) >= reserve):
         raise ValueError('Invalid total output transition/reserve')
     return p
 
@@ -54,8 +70,8 @@ def validate_sample_policy(sample):
     p = validate_policy(sample[KEY])
     ruler = sample.get('evaluation_protocol') == RULER_PROTOCOL
     if (sample.get('evaluation_protocol') not in (RULER_PROTOCOL, LONGBENCH_PROTOCOL)
-            or sample.get('thinking') is not True or sample.get('max_output_tokens') != OUTPUT_CAP
-            or len(sample['token_ids']) + OUTPUT_CAP > (82304 if ruler else 131072)
+            or sample.get('thinking') is not True or sample.get('max_output_tokens') != p['output_reserve']
+            or len(sample['token_ids']) + p['output_reserve'] > (82304 if ruler else 131072)
             or (ruler and (sample.get('execution_profile') != 'ruler-thinking' or not p['prefix_ids']))
             or (not ruler and p['prefix_ids'])):
         raise ValueError('Invalid total output sample policy')
@@ -75,7 +91,7 @@ class TotalBudgetState:
         self.answer_eos = False
 
     def forced_next(self):
-        if self.phase == 'thinking' and self.thinking == THINKING_CAP:
+        if self.phase == 'thinking' and self.thinking == self.policy['thinking_cap']:
             return self.policy['close_id']
         return self.queue[0] if self.queue else None
 
@@ -118,7 +134,7 @@ class TotalBudgetState:
                 self.answer_ids.append(token)
                 self.answer += 1
             self.seen += 1
-            if self.seen == OUTPUT_CAP:
+            if self.seen == self.policy['output_reserve']:
                 self.phase = 'done'
         return self
 
@@ -126,7 +142,7 @@ class TotalBudgetState:
         return dict(generated_answer_tokens=self.answer, forced_tokens=self.forced,
                     generated_thinking_open_tokens=self.opening_tokens,
                     thinking_cap_reached=self.closure == 'forced',
-                    answer_cap_reached=self.seen == OUTPUT_CAP and not self.answer_eos,
+                    answer_cap_reached=self.seen == self.policy['output_reserve'] and not self.answer_eos,
                     thinking_closure=self.closure,
                     scored_text=tokenizer.decode(self.answer_ids, skip_special_tokens=False))
 
@@ -141,17 +157,17 @@ def validate_outcome(value, policy):
     transition = len(policy['transition_ids']) + len(policy['prefix_ids'])
     latency = value.get('first_answer_content_seconds')
     capped = value.get('answer_cap_reached')
-    if (closure not in ('natural', 'forced') or value['thinking_tokens'] > THINKING_CAP
+    if (closure not in ('natural', 'forced') or value['thinking_tokens'] > policy['thinking_cap']
             or value['forced_tokens'] != transition + (closure == 'forced')
             or value['answer_tokens'] != n + transition
             or value['thinking_tokens'] + value['answer_tokens'] + value['control_tokens'] != value['output_tokens']
-            or value['output_tokens'] > OUTPUT_CAP or opening not in (0, 1)
+            or value['output_tokens'] > policy['output_reserve'] or opening not in (0, 1)
             or (policy['opening_in_prompt'] and opening != 0)
-            or type(capped) is not bool or (capped and value['output_tokens'] != OUTPUT_CAP)
+            or type(capped) is not bool or (capped and value['output_tokens'] != policy['output_reserve'])
             or value['control_tokens'] != 1 + opening + (not capped)
             or type(value.get('thinking_cap_reached')) is not bool
             or value['thinking_cap_reached'] != (closure == 'forced')
-            or (closure == 'forced') != (value['thinking_tokens'] == THINKING_CAP)
+            or (closure == 'forced') != (value['thinking_tokens'] == policy['thinking_cap'])
             or value.get('output_cap_reached') != capped
             or (n == 0 and latency is not None)
             or (n > 0 and (type(latency) not in (int, float) or not math.isfinite(latency) or latency < value['ttft_seconds']))):

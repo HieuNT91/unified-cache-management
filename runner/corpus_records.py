@@ -73,9 +73,11 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
                            ('thinking_tokens', 'answer_tokens', 'control_tokens', 'output_tokens', 'forced_tokens'))
                     or result['output_tokens'] != sum(result[k] for k in ('thinking_tokens', 'answer_tokens', 'control_tokens'))):
                 raise ValueError('Invalid committed answer metrics')
-            from runner.output_budget import OUTPUT_CAP
+            from runner.output_budget import OUTPUT_CAP, GREEDY_PROTOCOL, GREEDY_OUTPUT_CAP
             from scripts.ruler import CAPS
             cap = CAPS.get(row['subtask']) if protocol['generation_protocol'] == 'ruler-nonthinking-v1' else OUTPUT_CAP
+            if protocol['generation_protocol'] == GREEDY_PROTOCOL:
+                cap = GREEDY_OUTPUT_CAP
             if (result.get('max_output_tokens') != cap or result['output_tokens'] > cap
                     or len(result.get('output_token_ids', [])) != result['output_tokens']):
                 raise ValueError('Invalid committed answer output budget')

@@ -15,11 +15,11 @@ sys.path.insert(0, str(ROOT))
 from runner.corpus import relative
 from runner.corpus_records import accepted, NATIVE_ANSWER_VALIDATION
 from runner.setups import atomic_json, file_hash, fingerprint
-from runner.tree_collection import SCHEMA, RATIOS, actions, inventory
+from runner.tree_collection import SCHEMA, RATIOS, actions, inventory, phases, scheduled_actions
 from runner.tree_prophetkv import PROTOCOL, budget
 from runner.tree_profiles import validate
 from runner.thinking_budget import KEY
-from runner.output_budget import RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
+from runner.output_budget import GREEDY_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, greedy_policy, RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
 from scripts.collection_v3 import declaration, seeds, answer_metrics
 from scripts import longbench_a800_control as control
 from scripts.longbench_a800_data import read, freeze
@@ -57,7 +57,8 @@ def validate_rows(settings, rows):
         if (not re.fullmatch('[a-zA-Z0-9_-]+', row['id'])
                 or row['evaluation_protocol'] != settings['evaluation_protocol']):
             raise ValueError('Invalid prompt identity or thinking protocol')
-        validate_policy(row[KEY])
+        if validate_policy(row[KEY])['protocol'] != settings['generation_protocol']:
+            raise ValueError('Row generation policy differs from settings')
 
 
 def protect_paths(root, prepared, cache, model):
@@ -77,8 +78,9 @@ def protect_paths(root, prepared, cache, model):
 
 
 def protocol_for(settings, plan):
-    result = dict(settings, actions=actions(settings['percentages']),
-                  scheduled_actions=[a['id'] for a in actions(settings['percentages'])],
+    definitions = scheduled_actions(settings)
+    result = dict(settings, actions=definitions,
+                  scheduled_actions=[a['id'] for a in definitions],
                   answer_validation=NATIVE_ANSWER_VALIDATION, plan_sha256=fingerprint(plan),
                   prepared_receipt_sha256=plan['preparation_sha256'])
     result.pop('code', None)
@@ -118,7 +120,9 @@ def adopt(args):
     if getattr(args, 'kv_chunk_size', None) is not None:
         settings['kv_chunk_size'] = args.kv_chunk_size
     chunk_size(settings)
-    settings['phase_order'] = ['cached']
+    if getattr(args, 'greedy_2048', False):
+        settings['generation_protocol'] = GREEDY_PROTOCOL
+    settings['phase_order'] = phases(settings)
     if local:
         settings.update(local_validation=True, validation_prompt_ids=selected)
     if (args.root/'settings.json').exists():
@@ -141,7 +145,7 @@ def adopt(args):
         model_hashes = spec.get('tokenizer_hashes', {})
     else:
         if (spec.get('collection_protocol') != settings['collection_protocol']
-                or spec.get('generation_protocol') != settings['generation_protocol']
+                or spec.get('generation_protocol') != PREPARED_PROTOCOL
                 or type(spec.get('answers_per_question')) is not int
                 or spec['answers_per_question'] < args.answers_per_question
                 or spec.get('answer_seeds') != list(range(spec['answers_per_question']))
@@ -186,7 +190,7 @@ def adopt(args):
                 raise ValueError(f'{row["id"]} at {definition["id"]}: {error}') from error
         value = dict(row, ordinal=sample['source_row'], sha256=digest, dataset=args.dataset,
                      input_tokens=len(sample['token_ids']), evaluation_protocol=sample['evaluation_protocol'],
-                     **{KEY: sample[KEY]})
+                     **{KEY: greedy_policy(sample[KEY]) if settings['generation_protocol'] == GREEDY_PROTOCOL else sample[KEY]})
         if not ruler:
             metadata = sample['source_metadata']
             if (metadata['length'] not in ('short', 'medium', 'long')
@@ -204,15 +208,17 @@ def adopt(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         freeze(args.root/'settings.json', settings)
         freeze(args.root/'rows.json', rows)
+        definitions = scheduled_actions(settings)
+        baseline_count = len(rows)*len(seeds(settings)) if 'baseline' in settings['phase_order'] else 0
         plan = dict(schema=SCHEMA, settings_sha256=file_hash(args.root/'settings.json'),
             rows_sha256=file_hash(args.root/'rows.json'), preparation_sha256=receipt_hash,
-            manifest_sha256=manifest_hash, samples=len(rows), probes=0, baseline_answers=0,
+            manifest_sha256=manifest_hash, samples=len(rows), probes=0, baseline_answers=baseline_count,
             answers=len(rows)*len(definitions)*args.answers_per_question,
-            actions=definitions, phase_order=['cached'])
+            actions=definitions, phase_order=settings['phase_order'])
         freeze(args.root/'plan.json', plan)
         freeze(args.root/ROLE/'protocol.json', protocol_for(settings, plan))
         freeze(args.root/ROLE/'devices.json', dict(tp=tp, groups=groups))
-    print(f'Adopted {len(rows)} prompts; {plan["answers"]} tree answers; zero baseline/feature probes.', flush=True)
+    print(f'Adopted {len(rows)} prompts; {plan["answers"]} answers including {baseline_count} no-cache; zero feature probes.', flush=True)
 
 
 def load(base):
@@ -225,10 +231,11 @@ def load(base):
             or file_hash(Path(settings['prepared'])/'manifest.jsonl') != plan['manifest_sha256']):
         raise ValueError('Run metadata or prepared receipts changed')
     rows = read(base/'rows.json'); validate_rows(settings, rows)
-    expected = actions(settings['percentages'])
+    expected = scheduled_actions(settings)
+    baseline_count = len(rows)*len(seeds(settings)) if 'baseline' in phases(settings) else 0
     if (plan['actions'] != expected or plan['answers'] != len(rows)*len(expected)*len(seeds(settings))
-            or plan['probes'] != 0 or plan['baseline_answers'] != 0 or plan['samples'] != len(rows)
-            or plan['phase_order'] != ['cached'] or settings['phase_order'] != ['cached']):
+            or plan['probes'] != 0 or plan['baseline_answers'] != baseline_count or plan['samples'] != len(rows)
+            or plan['phase_order'] != phases(settings) or settings['phase_order'] != phases(settings)):
         raise ValueError('Tree collection scope changed')
     return settings, plan, rows
 
@@ -262,13 +269,13 @@ def report(base, final=False):
     if final and answers != plan['answers']:
         raise ValueError('Cannot finalize incomplete tree collection')
     result = dict(final=final, samples=plan['samples'], expected_answers=plan['answers'],
-        available_answers=answers, baseline_answers=0, feature_probes=0, methods=methods,
+        available_answers=answers, baseline_answers=methods.get('nocache', {}).get('overall', {}).get('completed', 0), feature_probes=0, methods=methods,
         answer_seeds=settings['answer_seeds'], report_validation='committed-results-only-v1')
     supervisor = base/ROLE/'supervisor.json'
     if supervisor.exists():
         saved = read(supervisor); result['supervisor'] = dict(saved, alive=control.alive(saved))
     atomic_json(base/('final.json' if final else 'status.json'), result)
-    lines = [f'Tree answers {answers}/{plan["answers"]}; no-cache 0; feature probes 0.', '',
+    lines = [f'Answers {answers}/{plan["answers"]}; no-cache {result["baseline_answers"]}; feature probes 0.', '',
              '| Method | Done | Accuracy % | TTFT s |', '|---|---:|---:|---:|']
     for name, summary in methods.items():
         value = summary['overall']; fmt = lambda v: 'N/A' if v is None else f'{v:.3f}'
@@ -285,10 +292,12 @@ def supervise(base):
         state = dict(pid=os.getpid(), identity=control.identity(os.getpid()), state='running', role=ROLE, started_at=time.time())
         atomic_json(base/ROLE/'supervisor.json', state)
         try:
-            control.execute_phase(base, ROLE, 'cached', state, run_loader=load, stage_loader=stage, entrypoint=__file__)
+            settings, plan, _ = load(base)
+            for phase in settings['phase_order']:
+                control.execute_phase(base, ROLE, phase, state, run_loader=load, stage_loader=stage, entrypoint=__file__)
             report(base, final=True)
             freeze(base/ROLE/'complete.json', dict(complete=True, owned_engines_exited=True,
-                   plan_sha256=file_hash(base/'plan.json'), baseline_answers=0, feature_probes=0))
+                   plan_sha256=file_hash(base/'plan.json'), baseline_answers=plan['baseline_answers'], feature_probes=0))
             state.update(state='complete', finished_at=time.time())
         except BaseException as error:
             state.update(state='failed', error=str(error), finished_at=time.time()); raise
@@ -312,11 +321,12 @@ def main():
     p.add_argument('--answers-per-question', type=int, default=1)
     p.add_argument('--answer-seeds', type=int, nargs='+',
                    help='LongBench tree only: distinct ascending seeds from prepared provenance; count must match answers-per-question')
+    p.add_argument('--greedy-2048', action='store_true', help='Measure fresh baseline and tree answers, greedy decoding, 2048 thinking / 3000 total')
     p.add_argument('--kv-chunk-size', type=int, choices=(512, 1024, 2048, 4096),
                    help='Derive runtime chunk boundaries from unchanged prepared tokens; requires a new experiment')
     p.add_argument('--percentages', type=int, nargs='+', default=list(RATIOS))
     p.add_argument('--role', choices=(ROLE,), default=ROLE)
-    p.add_argument('--phase', choices=('cached',))
+    p.add_argument('--phase', choices=('baseline', 'cached'))
     p.add_argument('--attempt'); p.add_argument('--group', type=int, default=0)
     args = p.parse_args()
     for key, value in vars(args).items():
@@ -331,9 +341,9 @@ def main():
         if args.command != 'configure':
             control.detach(args.root, ROLE, resume=args.command == 'resume', stage_loader=stage, entrypoint=__file__)
     elif args.command == 'worker':
-        if args.phase != 'cached' or args.attempt is None:
-            p.error('worker requires --phase cached and --attempt')
-        control.worker(args.root, ROLE, 'cached', args.attempt, args.group, stage_loader=stage)
+        if args.phase not in read(args.root/'settings.json')['phase_order'] or args.attempt is None:
+            p.error('worker requires a scheduled --phase and --attempt')
+        control.worker(args.root, ROLE, args.phase, args.attempt, args.group, stage_loader=stage)
     elif args.command == 'supervise':
         supervise(args.root)
     elif args.command == 'stop':

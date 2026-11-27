@@ -34,13 +34,25 @@ def actions(percentages):
     return [dict(id=f'{METHOD}-{p}', method=METHOD, ratio=p/100) for p in percentages]
 
 
+def phases(protocol):
+    from runner.output_budget import GREEDY_PROTOCOL
+    return ['baseline', 'cached'] if protocol.get('generation_protocol') == GREEDY_PROTOCOL else ['cached']
+
+
+def scheduled_actions(protocol):
+    definitions = actions(protocol['percentages'])
+    if 'baseline' in protocol['phase_order']:
+        definitions.insert(0, dict(id='nocache', method='baseline', ratio=None))
+    return definitions
+
+
 def inventory(protocol):
     chunk_size(protocol)
-    expected = actions(protocol['percentages'])
+    expected = scheduled_actions(protocol)
     if (protocol.get('schema') != SCHEMA or protocol.get('tree_protocol') != PROTOCOL
             or protocol.get('actions') != expected
             or protocol.get('scheduled_actions') != [a['id'] for a in expected]
-            or protocol.get('phase_order') != ['cached']
+            or protocol.get('phase_order') != phases(protocol)
             or protocol.get('answer_validation') != 'native-answer-diagnostics-v1'):
         raise ValueError('Invalid tree-prophetkv collection protocol')
     return {a['id']: a for a in expected}

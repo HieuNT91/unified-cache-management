@@ -21,7 +21,8 @@ def generate(engine, tokens, budget, request_id, thinking=False, *, sample=None,
         extra[KEY] = policy
     state = BudgetState(policy) if policy is not None else None
     answer_first = None
-    params = SamplingParams(temperature=.6 if thinking else 0., top_p=.95 if thinking else 1.,
+    temperature = policy['sampling']['temperature'] if policy else (.6 if thinking else 0.)
+    params = SamplingParams(temperature=temperature, top_p=.95 if thinking else 1.,
                             top_k=20 if thinking else 32, min_p=0., seed=seed, max_tokens=budget,
                             extra_args=extra or None, ignore_eos=policy is not None)
     # vLLM normalizes greedy top_k to zero in __post_init__. Preserve the
