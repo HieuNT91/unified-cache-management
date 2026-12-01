@@ -132,12 +132,21 @@ def progress(base, role, message, group=0):
     print(message, flush=True)
 
 
-def pending(protocol, rows, root, cases):
+def execution_seeds(protocol, case, only_seed):
+    schedule = seeds(protocol, case)
+    if only_seed is None:
+        return schedule
+    if only_seed not in schedule:
+        raise ValueError('Selected seed is outside the frozen schedule')
+    return [only_seed]
+
+
+def pending(protocol, rows, root, cases, only_seed=None):
     return [r for r in rows if any(accepted(root, c, r, protocol, **({'seed': seed} if seed is not None else {})) is None
-                                  for c in cases for seed in seeds(protocol, c))]
+                                  for c in cases for seed in execution_seeds(protocol, c, only_seed))]
 
 
-def worker(base, role, phase, attempt, group=0, *, stage_loader=None):
+def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=None):
     from runner.corpus_runtime import Engine
     from runner.setups import check_environment
     target = 'features' if phase == 'features' else role
@@ -148,7 +157,7 @@ def worker(base, role, phase, attempt, group=0, *, stage_loader=None):
     cases = (['probe'] if phase == 'features' else ['nocache'] if phase == 'baseline'
              else [c for c in protocol['scheduled_actions'] if c != 'nocache'])
     rows = ordered_rows(rows, protocol, group)
-    remaining = pending(protocol, rows, root, cases)
+    remaining = pending(protocol, rows, root, cases, only_seed)
     if not remaining:
         return
     if check_environment(protocol['tp']) != protocol['groups'][group]:
@@ -169,7 +178,7 @@ def worker(base, role, phase, attempt, group=0, *, stage_loader=None):
                 progress(base, role, f"{phase}: starting {row['id']}", group)
                 engine.begin(row)
                 for case in cases:
-                    for seed in seeds(protocol, case):
+                    for seed in execution_seeds(protocol, case, only_seed):
                         kwargs = {'seed': seed} if seed is not None else {}
                         if accepted(root, case, row, protocol, **kwargs) is not None:
                             continue
@@ -263,14 +272,14 @@ def worker_failure(receipt, code, reason=None):
                         'Inspect the worker error before resuming; the exit code alone does not identify the cause.')
 
 
-def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=None, entrypoint=None):
+def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=None, entrypoint=None, only_seed=None):
     settings, _, _ = (run_loader or load)(base)
     if settings.get('naive_reuse') and phase != 'cached':
         raise ValueError('Naive reuse runs only its cached answer phase')
     target = 'features' if phase == 'features' else role
     protocol, rows = (stage_loader or stage)(base, target)
     cases = ['probe'] if phase == 'features' else ['nocache'] if phase == 'baseline' else [c for c in protocol['scheduled_actions'] if c != 'nocache']
-    if not pending(protocol, rows, base/target, cases):
+    if not pending(protocol, rows, base/target, cases, only_seed):
         engines_idle(base/target)
         return
     engines_idle(base/target); engines_idle(base/role)
@@ -280,10 +289,12 @@ def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=Non
     try:
         for group, devices in enumerate(protocol['groups']):
             subset = [r for r in rows if r['ordinal'] % len(protocol['groups']) == group]
-            if not pending(protocol, subset, base/target, cases):
+            if not pending(protocol, subset, base/target, cases, only_seed):
                 continue
             command = [sys.executable, '-u', str(Path(entrypoint or __file__).resolve()), 'worker', '--root', str(base),
                        '--role', role, '--phase', phase, '--attempt', attempt, '--group', str(group)]
+            if only_seed is not None:
+                command.extend(['--only-seed', str(only_seed)])
             log_path = base/role/f'{phase}-{attempt}-group{group}.log'
             with log_path.open('a') as log:
                 child = subprocess.Popen(command, cwd=ROOT, env=environment(','.join(devices)),
@@ -323,7 +334,7 @@ def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=Non
                         exit_code=child.returncode, owned_engines_exited=not group_alive(child.pid)))
     engines_idle(base/role); engines_idle(base/target)
     cleanup_caches(base/target, protocol)
-    if pending(protocol, rows, base/target, cases):
+    if pending(protocol, rows, base/target, cases, only_seed):
         raise RuntimeError('Workers exited without all scheduled records')
 
 
@@ -406,7 +417,7 @@ def supervise(base, role, cached_only=False):
             atomic_json(state_root/'supervisor.json', state)
 
 
-def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, entrypoint=None):
+def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, entrypoint=None, only_seed=None):
     (stage_loader or stage)(base, role)
     target = base/role
     with (target/'launch.lock').open('a') as lock:
@@ -419,6 +430,8 @@ def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, en
         if (target/'supervisor.json').exists() and not resume:
             raise ValueError('Existing attempt; use resume for missing work')
         command = ['nohup', sys.executable, '-u', str(Path(entrypoint or __file__).resolve()), 'supervise', '--root', str(base), '--role', role]
+        if only_seed is not None:
+            command.extend(['--only-seed', str(only_seed)])
         if cached_only:
             command.append('--cached-only')
         helper = '''import json,subprocess,sys

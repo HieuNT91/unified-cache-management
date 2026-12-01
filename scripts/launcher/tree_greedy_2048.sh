@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [[ $# != 2 ]]; then
-  echo "Usage: bash $0 a800|l20 configure|detach|resume|status|status_same_count|stop" >&2
+  echo "Usage: bash $0 a800|l20 configure|detach|resume|resume-seed0|status|status_same_count|stop" >&2
   exit 2
 fi
 case "$1" in
@@ -18,6 +18,10 @@ case "$2" in
     report=experiment_task_breakdown.py
     [[ "$2" == status ]] || report=experiment_same_count.py
     exec env CUDA_VISIBLE_DEVICES='' "$PYTHON_BIN" "$root/scripts/$report" "$EXPERIMENT_DIR"
+    ;;
+  resume-seed0)
+    [[ "$1" == a800 ]] || { echo "resume-seed0 requires A800 LongBench v2" >&2; exit 2; }
+    exec env CUDA_VISIBLE_DEVICES='' "$PYTHON_BIN" "$root/scripts/tree_prophetkv_data.py" resume-seed0 --root "$EXPERIMENT_DIR"
     ;;
   configure|detach|resume|stop)
     exec bash "$root/scripts/launcher/$launcher" "$2" --greedy-2048

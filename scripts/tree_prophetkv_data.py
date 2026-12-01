@@ -285,7 +285,13 @@ def report(base, final=False):
     return result
 
 
-def supervise(base):
+def seed0_scope(settings):
+    if (settings.get('dataset') != 'longbench-v2'
+            or settings.get('generation_protocol') != GREEDY_PROTOCOL or 0 not in seeds(settings)):
+        raise ValueError('resume-seed0 requires an existing greedy LongBench v2 run containing seed 0')
+
+
+def supervise(base, only_seed=None):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     with (base/ROLE/'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -293,8 +299,18 @@ def supervise(base):
         atomic_json(base/ROLE/'supervisor.json', state)
         try:
             settings, plan, _ = load(base)
+            if only_seed is not None:
+                seed0_scope(settings)
+                state['only_seed'] = only_seed
             for phase in settings['phase_order']:
-                control.execute_phase(base, ROLE, phase, state, run_loader=load, stage_loader=stage, entrypoint=__file__)
+                control.execute_phase(base, ROLE, phase, state, run_loader=load, stage_loader=stage,
+                                      entrypoint=__file__, only_seed=only_seed)
+            if only_seed is not None:
+                # execute_phase verified every selected record and owned-engine exit.
+                freeze(base/ROLE/'complete-seed-0.json', dict(seed=0, owned_engines_exited=True,
+                       plan_sha256=file_hash(base/'plan.json'), answers=plan['samples']*len(plan['actions'])))
+                state.update(state='seed-0-complete', finished_at=time.time())
+                return
             report(base, final=True)
             freeze(base/ROLE/'complete.json', dict(complete=True, owned_engines_exited=True,
                    plan_sha256=file_hash(base/'plan.json'), baseline_answers=plan['baseline_answers'], feature_probes=0))
@@ -307,8 +323,9 @@ def supervise(base):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('configure', 'start', 'detach', 'resume', 'stop', 'status', 'report', 'supervise', 'worker'))
+    p.add_argument('command', choices=('configure', 'start', 'detach', 'resume', 'resume-seed0', 'stop', 'status', 'report', 'supervise', 'worker'))
     p.add_argument('--root', type=Path, required=True)
+    p.add_argument('--only-seed', type=int, choices=(0,), help=argparse.SUPPRESS)
     for name in ('model', 'prepared', 'cache-root'):
         p.add_argument('--'+name, type=Path)
     p.add_argument('--dataset', choices=('ruler', 'longbench-v2'))
@@ -334,7 +351,13 @@ def main():
             setattr(args, key, value.resolve())
     if args.command != 'worker' and os.environ.get('CUDA_VISIBLE_DEVICES', ''):
         raise ValueError('Coordinator must be CPU-only')
-    if args.command in ('configure', 'start', 'detach', 'resume'):
+    if args.only_seed is not None and args.command not in ('worker', 'supervise'):
+        p.error('Use resume-seed0 to select seed 0')
+    if args.command == 'resume-seed0':
+        settings, _, _ = load(args.root)
+        seed0_scope(settings)
+        control.detach(args.root, ROLE, resume=True, stage_loader=stage, entrypoint=__file__, only_seed=0)
+    elif args.command in ('configure', 'start', 'detach', 'resume'):
         if any(getattr(args, k) is None for k in ('dataset', 'model', 'prepared', 'cache_root')):
             p.error('Launch requires dataset/model/prepared/cache-root (loaded from the launcher env)')
         adopt(args)
@@ -343,9 +366,9 @@ def main():
     elif args.command == 'worker':
         if args.phase not in read(args.root/'settings.json')['phase_order'] or args.attempt is None:
             p.error('worker requires a scheduled --phase and --attempt')
-        control.worker(args.root, ROLE, args.phase, args.attempt, args.group, stage_loader=stage)
+        control.worker(args.root, ROLE, args.phase, args.attempt, args.group, stage_loader=stage, only_seed=args.only_seed)
     elif args.command == 'supervise':
-        supervise(args.root)
+        supervise(args.root, only_seed=args.only_seed)
     elif args.command == 'stop':
         from scripts.launcher_stop import stop
         stage(args.root, ROLE)
