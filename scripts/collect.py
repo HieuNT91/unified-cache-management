@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Collect the shards of one table (model x benchmark x chunk size) into accuracy and TTFT tables.
 
-    python scripts/collect.py TABLE_DIR --manifest MANIFEST [--final]
+    python scripts/collect.py TABLE_DIR --manifest MANIFEST [--machines MACHINES.json] [--final]
 
 TABLE_DIR holds one directory per shard (each written by `run.sh sweep --shard k --shards N --output
 TABLE_DIR/<shard>`, directory names are free; directories under a name containing _quarantine are ignored). Shards
-may split the configurations (e.g. full and the cached methods as separate shard sets) but must agree on everything
-else (inputs, manifest, model, runtime code, window, chunk size, TP), and each (configuration, prompt) must be
-measured exactly once. Without --final the tables cover the prompts measured so far, and the paired columns cover only the
-prompts every configuration has finished; --final requires every shard complete and every prompt measured.
---full-from TABLE --full-manifest M takes `full` from a sibling table (another chunk size of the same prompts on
-the same machine) after checking that every prompt's token IDs agree. Writes TABLE_DIR/tables.{md,json}.
+may split the configurations (e.g. full and the cached methods as separate shard sets) and may run on different
+machines with different tensor parallelism, but must agree on everything else (inputs, manifest, model, runtime code,
+window, chunk size), and each (configuration, prompt) must be measured exactly once. Accuracy pools every prompt.
+TTFT is only comparable on one machine: --machines maps GPU UUIDs to machine names (a shard's machine is the one its
+GPUs belong to), and the paired TTFT/speedup table is computed per machine over the prompts every configuration has
+measured there. Without --final the tables cover the prompts measured so far; --final requires every shard complete
+and every prompt measured. --full-from TABLE --full-manifest M takes `full` from a sibling table (another chunk size
+of the same prompts) after checking that every prompt's token IDs agree. Writes TABLE_DIR/tables.{md,json}.
 """
 import argparse
 import hashlib
@@ -30,18 +32,30 @@ def token_hashes(manifest):
             for r in manifest_entries(manifest)}
 
 
-def load(table, manifest, final):
-    """Shards may split the configurations (full and the cached methods run as separate shards); they must agree on
-    everything else (inputs, manifest, model, runtime code, window, chunk size, TP)."""
+def machine_of(uuids, machines):
+    """The machine a shard ran on: every one of its GPUs must map to the same machine (one group without a map)."""
+    if machines is None:
+        return 'all'
+    names = {machines.get(u) for u in uuids}
+    if len(names) != 1 or None in names:
+        raise RuntimeError(f'GPUs {uuids} do not map to one machine')
+    return names.pop()
+
+
+def load(table, manifest, final, machines=None):
+    """Shards may split the configurations (full and the cached methods run as separate shards) and the machines
+    (with different TP); they must agree on everything else (inputs, manifest, model, runtime code, window, chunk
+    size). Every result is returned with the machine its shard ran on."""
     rows = manifest_entries(manifest)
     expected = [dict(prompt_id=r['id'], subtask=evaluation_metadata({}, r)['subtask']) for r in rows]
-    common, groups, complete = set(), {}, 0
+    common, groups, where = set(), {}, {}
     for plan_path in sorted(table.glob('*/group-*/plan.json')):
         if '_quarantine' in str(plan_path.relative_to(table)):
             continue
         plan = json.loads(plan_path.read_text())
-        spec = {k: v for k, v in plan['identity_spec'].items() if k not in ('configs', 'shards')}
+        spec = {k: v for k, v in plan['identity_spec'].items() if k not in ('configs', 'shards', 'tp')}
         common.add(json.dumps(spec, sort_keys=True))
+        where[plan_path.parent.parent.name] = machine_of(plan['gpu_uuids'], machines)
         names = tuple(c['name'] for c in plan['configurations'])
         shards = groups.setdefault(names, dict(count=plan['shards'], seen=set(), complete=0))
         if plan['shards'] != shards['count'] or plan['shard'] in shards['seen']:
@@ -49,7 +63,7 @@ def load(table, manifest, final):
         shards['seen'].add(plan['shard'])
         shards['complete'] += (plan_path.parent / 'complete.json').exists()
     if len(common) != 1:
-        raise RuntimeError(f'{len(common)} different sweep identities (inputs/model/code/window/chunk/TP) in {table}')
+        raise RuntimeError(f'{len(common)} different sweep identities (inputs/model/code/window/chunk) in {table}')
     order = ['full'] + [f'{m}-{p}' for m in ('prophetkv', 'cacheblend', 'treekv') for p in range(1, 101)]
     configs = sorted({n for names in groups for n in names}, key=order.index)
     if len(configs) != sum(len(names) for names in groups):
@@ -66,23 +80,30 @@ def load(table, manifest, final):
         record = json.loads(path.read_text())
         if record['config'] != rel.parts[1] or record['prompt_id'] in records[rel.parts[1]]:
             raise RuntimeError(f'Duplicate or misplaced result: {path}')
-        records[rel.parts[1]][record['prompt_id']] = record
+        records[rel.parts[1]][record['prompt_id']] = dict(record, machine=where[rel.parts[0]])
     return expected, configs, records, done, count
 
 
 def summarize(expected, configs, records, final):
+    """Accuracy over every measured prompt; paired TTFT per machine over the prompts every configuration has
+    measured on that machine (a prompt whose configurations ran on different machines is not paired)."""
     status = 'completed' if final else 'running'
-    reports = {name: aggregate(list(records[name].values()), expected, dict(method=name), status) for name in configs}
-    common = set.intersection(*(set(records[name]) for name in configs))
+    clean = {name: [{k: v for k, v in r.items() if k != 'machine'} for r in records[name].values()] for name in configs}
+    reports = {name: aggregate(clean[name], expected, dict(method=name), status) for name in configs}
     paired = {}
-    for name in configs:
-        rows = [records[name][p] for p in sorted(common)]
-        paired[name] = dict(prompts=len(rows),
-            accuracy_percent=100 * statistics.mean(r['accuracy'] for r in rows) if rows else None,
-            mean_ttft_seconds=statistics.mean(r['timings']['ttft_seconds'] for r in rows) if rows else None)
-    if 'full' in paired and paired['full']['prompts']:
+    for machine in sorted({r['machine'] for name in configs for r in records[name].values()}):
+        common = set.intersection(*({p for p, r in records[name].items() if r['machine'] == machine}
+                                    for name in configs))
+        table = {}
         for name in configs:
-            paired[name]['speedup_vs_full'] = paired['full']['mean_ttft_seconds'] / paired[name]['mean_ttft_seconds']
+            rows = [records[name][p] for p in sorted(common)]
+            table[name] = dict(prompts=len(rows),
+                accuracy_percent=100 * statistics.mean(r['accuracy'] for r in rows) if rows else None,
+                mean_ttft_seconds=statistics.mean(r['timings']['ttft_seconds'] for r in rows) if rows else None)
+        if 'full' in table and table['full']['prompts']:
+            for name in configs:
+                table[name]['speedup_vs_full'] = table['full']['mean_ttft_seconds'] / table[name]['mean_ttft_seconds']
+        paired[machine] = table
     return reports, paired
 
 
@@ -100,14 +121,15 @@ def markdown(table, reports, paired, configs, done, count, final):
                      + f" | {fmt(r['overall']['accuracy_percent'])} | "
                      + ('—' if r['overall']['mean_ttft_seconds'] is None else f"{r['overall']['mean_ttft_seconds']:.2f}")
                      + ' |')
-    n = next(iter(paired.values()))['prompts']
-    lines += ['', f'## Paired over the {n} prompts every configuration has measured', '',
-              '| Config | Accuracy (%) | Mean TTFT (s) | Speedup vs full |', '|---|---:|---:|---:|']
-    for name in configs:
-        p = paired[name]
-        lines.append(f"| {name} | {fmt(p['accuracy_percent'])} | "
-                     + ('—' if p['mean_ttft_seconds'] is None else f"{p['mean_ttft_seconds']:.2f}") + ' | '
-                     + ('—' if p.get('speedup_vs_full') is None else f"{p['speedup_vs_full']:.2f}×") + ' |')
+    for machine, table in paired.items():
+        n = next(iter(table.values()))['prompts']
+        lines += ['', f'## Machine {machine}: paired over the {n} prompts every configuration has measured there', '',
+                  '| Config | Accuracy (%) | Mean TTFT (s) | Speedup vs full |', '|---|---:|---:|---:|']
+        for name in configs:
+            p = table[name]
+            lines.append(f"| {name} | {fmt(p['accuracy_percent'])} | "
+                         + ('—' if p['mean_ttft_seconds'] is None else f"{p['mean_ttft_seconds']:.2f}") + ' | '
+                         + ('—' if p.get('speedup_vs_full') is None else f"{p['speedup_vs_full']:.2f}×") + ' |')
     return '\n'.join(lines) + '\n'
 
 
@@ -118,8 +140,10 @@ def main():
     parser.add_argument('--final', action='store_true')
     parser.add_argument('--full-from', type=Path, help='take full from this table (same machine, same token IDs)')
     parser.add_argument('--full-manifest', type=Path, help='manifest of the --full-from table')
+    parser.add_argument('--machines', type=Path, help='JSON object mapping GPU UUIDs to machine names')
     args = parser.parse_args()
-    expected, configs, records, done, count = load(args.table, args.manifest, args.final)
+    machines = json.loads(args.machines.read_text()) if args.machines else None
+    expected, configs, records, done, count = load(args.table, args.manifest, args.final, machines)
     if args.full_from:
         # Full prefill does not depend on the chunk size: reuse the sibling table's full after checking that
         # every prompt has the same token IDs in both preparations.
@@ -128,7 +152,7 @@ def main():
         mine, theirs = token_hashes(args.manifest), token_hashes(args.full_manifest)
         if mine != theirs:
             raise RuntimeError('--full-from table was prepared from different prompts')
-        _, other, full, d, c = load(args.full_from, args.full_manifest, args.final)
+        _, other, full, d, c = load(args.full_from, args.full_manifest, args.final, machines)
         if 'full' not in other:
             raise RuntimeError('--full-from table has no full results')
         configs, records = ['full'] + configs, dict(full=full['full'], **records)
