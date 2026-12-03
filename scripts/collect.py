@@ -13,6 +13,7 @@ prompts every configuration has finished; --final requires every shard complete 
 the same machine) after checking that every prompt's token IDs agree. Writes TABLE_DIR/tables.{md,json}.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import statistics
@@ -21,6 +22,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runner.common import atomic_json, manifest_entries  # noqa: E402
 from runner.reporting import aggregate, evaluation_metadata  # noqa: E402
+
+
+def token_hashes(manifest):
+    """Prompt ID -> hash of the prepared token IDs (the only input full prefill depends on)."""
+    return {r['id']: hashlib.sha256(json.dumps(json.loads(r['prepared'].read_text())['token_ids']).encode()).hexdigest()
+            for r in manifest_entries(manifest)}
 
 
 def load(table, manifest, final):
@@ -118,9 +125,7 @@ def main():
         # every prompt has the same token IDs in both preparations.
         if 'full' in configs or not args.full_manifest:
             raise ValueError('--full-from needs --full-manifest and a table without its own full')
-        mine = {r['id']: json.loads(r['prepared'].read_text())['prompt_sha256'] for r in manifest_entries(args.manifest)}
-        theirs = {r['id']: json.loads(r['prepared'].read_text())['prompt_sha256']
-                  for r in manifest_entries(args.full_manifest)}
+        mine, theirs = token_hashes(args.manifest), token_hashes(args.full_manifest)
         if mine != theirs:
             raise RuntimeError('--full-from table was prepared from different prompts')
         _, other, full, d, c = load(args.full_from, args.full_manifest, args.final)
