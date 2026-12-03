@@ -1,359 +1,102 @@
-# ProphetKV · Qwen3-32B
+# TreeKV — tái sử dụng KV theo chunk, so với full / ProphetKV / CacheBlend
 
-A focused runtime with four modes: no-cache baseline, original all-layer
-ProphetKV, selective ProphetKV with configurable scoring layers, and a frozen
-attention router. Results and model weights are not included.
+Một runtime duy nhất (vLLM 0.9.2 + connector UCM 0.3.0) cho bài toán: prompt dài được ghép từ các chunk
+đã có KV cache (mỗi chunk được encode **một mình**, vị trí gốc), phần hậu tố (câu hỏi) luôn tính mới.
+Mỗi method chọn một tập token ngữ cảnh để **tính lại** ở mọi layer; phần còn lại dùng KV cũ.
+Bốn method dùng chung engine, chung prompt token id, chung lịch chunked prefill — chỉ khác cách chọn:
 
-Native attention router deployment starts at [scripts/A800_ROUTER.md](scripts/A800_ROUTER.md).
-It adds `--method router --router-policy PATH --router-id router1` for prepared
-inputs and persistent setups. The three learned policies remain frozen; the A800
-workflow regenerates the 1300-row test cohort and validates all 9100 answers.
-
-All modes use Qwen3-32B BF16, YaRN **4×** with an original 32768-position window
-and a **131072-token** total window. All modes use **chunked prefill**,
-with at most **16384 scheduled tokens per step**. This budget does not reduce
-the context window or the full-prompt KV allocation. Prefix caching is disabled;
-baseline also omits the UCM connector entirely. Normal autoregressive KV caching
-within a request remains enabled.
-
-The default is TP4, eager execution, native thinking and a 16384-token output
-cap for the fixed methods. The router uses non-thinking256 and independent
-KV65920/1031-block capacity beneath the same 131072-position YaRN table.
-Input plus output must fit the window; preparation rejects oversized inputs
-without truncation. `prepare --no-thinking --max-output-tokens 256` selects
-non-thinking generation. Every method reads the same prepared token IDs.
-
-## Environment
-
-Use Linux/CUDA and Python 3.10 with an installed CUDA build of **uc-manager
-0.3.0**, **vLLM 0.9.2**, **torch 2.7.0**, and **transformers 4.53.2**.
-This tree supplies the Python runtime and process-local vLLM patches; the
-installed UCM distribution supplies its ABI-compatible `ucmpcstore` and
-`ucmmetrics` native libraries. It does not edit the installed environment.
-This is not a standalone replacement for the native UCM build system.
-
-Use an unquantized local Qwen3-32B checkpoint and GPUs with enough aggregate
-memory for BF16 weights, full-context KV, bounded prefill activations, and
-suffix-probe state.
-There is no quantization or CPU offload. A full 128K run needs substantially
-more memory than weights alone; GPU execution of this extracted branch has
-not yet been validated.
-
-```bash
-export PYTHON_BIN=/path/to/environment/bin/python
-export MODEL_PATH=/path/to/Qwen3-32B
-# Supply your own long context.txt and question.txt (at least two context chunks).
-bash run.sh prepare --model "$MODEL_PATH" --context context.txt \
-  --question question.txt --output inputs/prompt.json
-
-# Inspect configuration without starting an engine:
-bash run.sh run --model "$MODEL_PATH" --input inputs/prompt.json \
-  --method selective_prophetkv --num-layers 5 --output outputs/selective --dry-run
-
-# Set actual UUIDs for your intended devices before running.
-export CUDA_VISIBLE_DEVICES=GPU-uuid1,GPU-uuid2,GPU-uuid3,GPU-uuid4
-bash run.sh run --model "$MODEL_PATH" --input inputs/prompt.json \
-  --method baseline --output outputs/baseline
-bash run.sh run --model "$MODEL_PATH" --input inputs/prompt.json \
-  --method prophetkv --ratio 0.2 --output outputs/prophetkv
-bash run.sh run --model "$MODEL_PATH" --input inputs/prompt.json \
-  --method selective_prophetkv --ratio 0.2 --layers 45 48 50 56 58 \
-  --output outputs/selective
-```
-
-Each experiment output directory must be new. Legacy `--input` runs are
-foreground, one prompt and one engine per invocation. Use `--tp` to match the number of visible UUIDs.
-`--num-layers N` uses the **last N** decoder layers, e.g. 5 means 59–63.
-`--layers` accepts an explicit set instead; the runtime sorts IDs ascending.
-Both forms are mutually exclusive. With all 64 layers, selective scoring
-uses the same layer mean as original ProphetKV.
-
-## Prepare a persistent collection once
-
-A setup holds frozen tokens and independent context KV for the entire collection.
-Create a JSONL manifest with unique string IDs. Paths are relative to the manifest:
-
-```jsonl
-{"id":"raw-example","context":"context.txt","question":"question.txt","subtask":"retrieval","references":["target"],"scoring":"exact_match"}
-{"id":"imported-example","prepared":"inputs/prompt.json","subtask":"multiple-choice","references":["B"],"scoring":"choice"}
-```
-
-Raw entries use the tokenizer/chat template once. Imported JSON must have the
-existing `prepare` schema, including model-config hash, token IDs, boundaries,
-question positions, thinking flag and output cap. Imported tokens and boundaries
-are preserved exactly. All samples must have at least two block-aligned context
-chunks, a common delimiter, and the complete question in a fresh suffix of at
-least 256 tokens. Duplicate independent chunks share storage.
-
-```bash
-# CPU configuration and disk estimate only; writes nothing and starts no engine.
-bash run.sh setup --model "$MODEL_PATH" --manifest prompts.jsonl \
-  --output .cache/setups/collection --tp 4 --dry-run
-
-# After explicitly assigning CUDA_VISIBLE_DEVICES to suitable GPU UUIDs:
-bash run.sh setup --model "$MODEL_PATH" --manifest prompts.jsonl \
-  --output .cache/setups/collection --tp 4
-
-bash run.sh run --setup .cache/setups/collection \
-  --method prophetkv --ratio .1 --output outputs/prophet10
-bash run.sh run --setup .cache/setups/collection \
-  --method selective_prophetkv --num-layers 5 --ratio .2 --output outputs/selective20
-bash run.sh run --setup .cache/setups/collection \
-  --method baseline --output outputs/baseline
-
-# Optional subset, in the requested order, with a new generation cap:
-bash run.sh run --setup .cache/setups/collection --prompt-ids imported-example \
-  --method selective_prophetkv --layers 45 48 50 56 58 --ratio .2 \
-  --max-output-tokens 256 --output outputs/subset --dry-run
-```
-
-`setup --kv-chunk-size` defaults to **4096** and accepts multiples of 64 from 64
-through **16384**. It controls raw formatting and the maximum imported context
-chunk length. `--context-length` defaults to **131072** and limits the *formatted
-input*. Independently, input plus output must fit the model's 131072-token window.
-Neither limit truncates inputs or changes the 16384-token scheduling budget.
-Raw entries default to thinking with a 16384-token output cap; use `--no-thinking`
-or `--max-output-tokens` when preparing them. Imports retain their generation
-settings unless the output cap is explicitly overridden.
-
-Runs inherit model and TP from the setup. `--model` may point to a relocated,
-content-identical checkpoint; `--tp`, if supplied, must match. Changing the method,
-ratio, either selective-layer interface, or a fitting output cap reuses the same
-KV keys. Model weights/configuration, tokenizer/template, frozen tokens/boundaries,
-chunk size, context limit, suffix policy, logical TP layout, dtype, RoPE, runtime
-sources and cache format are fingerprinted. Initial preparation hashes local
-checkpoint files; unchanged file size/mtime/ctime/inode/device stamps allow later
-calls to reuse those hashes. Relocated or changed files are hashed again.
-
-Setup prints expected KV payload disk usage before GPU construction; allow extra
-space for metadata and temporary writes. One engine constructs incomplete chunks,
-checking every TP shard's committed filename and byte size, waiting for transfers,
-and retiring each request. The exclusive build lock excludes readers and other
-builders. Repeating the matching setup command validates the inventory and returns
-without tokenization or an engine when complete. After interruption, repeat that
-command to fill only incomplete chunks; complete shards remain intact. Incompatible
-preparation settings require a new setup directory. Live orphan build workers block
-reuse until they exit. Completion is atomically published after shard fsync and
-verified retirement/worker exit.
-
-Each experiment holds a shared lock, runs selected prompts sequentially with one
-engine, and uses only read-only KV operations. Warmup uses the first frozen prompt;
-priming and measured requests get independent execution IDs. Alignment, scores,
-masks and repaired KV stay in request-local GPU memory. No population, persistent
-warmup writes, cache deletion, or reconstruction fallback occurs. Missing/incomplete
-KV fails with instructions to rerun setup. Baseline reads frozen tokens, creates no
-connector, and never accesses KV shards. Legacy single-input runs still construct
-and retire their own temporary cache.
-
-Setup artifacts are `setup.json`, `samples/`, `inventory.json`, `progress.json`
-(one-time construction timings and resumable attempts), `cache/`, and
-`complete.json`. Collection outputs contain numbered per-prompt directories with
-`result.json` and `diagnostics.json`, plus `summary.json`. Results retain prompt IDs,
-setup fingerprint, generation/validation/retirement timings and a reference to
-one-time construction timings; loading and warmup appear once in the summary.
-TTFT excludes preparation, loading, warmup, priming, readiness and validation.
-
-### Live and final aggregation
-
-Every `run --setup` writes two aggregate reports in its experiment output directory:
-
-- `live_aggregation.json`, `.csv`, `.md`: an initial empty report, refreshed after
-  each validated and retired measured prompt. Caught failures/interruption preserve
-  completed results and mark the live report `failed`/`interrupted`.
-- `final_aggregation.json`, `.csv`, `.md`: published only after all selected prompts
-  succeed and the engine has shut down. Failed or partial runs have no final report.
-
-Each report includes a row per **subtask** and an **overall** row: completed/expected
-counts, mean/median TTFT in seconds, accuracy percent and scored/unscored counts,
-mean thinking length and mean answer length in tokens. JSON/CSV also include token
-totals, separate control/output token counts, output-cap counts, and unfinished
-thinking counts. Overall metrics are **prompt-weighted**; they are not an unweighted
-average of subtask means. Empty subtask rows remain visible while work is pending.
-The JSON file is the authoritative atomic snapshot. To inspect progress:
-
-```bash
-cat outputs/prophet10/live_aggregation.md
-# Once the run finishes:
-cat outputs/prophet10/final_aggregation.md
-```
-
-Add optional `subtask`, `references` (a string or list of strings), and `scoring`
-to each setup manifest row, as in the examples above. Imported prepared JSON can
-also carry these fields; `task`/`answers` are accepted as imported aliases. Explicit
-manifest fields override imported metadata. These labels and reference answers are
-frozen separately from KV identity and never enter inference or token selection.
-Repeated setup rejects changed evaluation metadata; use a different setup directory
-for a revised evaluation. Each run saves its selected evaluation in `evaluation.json`.
-
-| Per-prompt `scoring` | Score in [0, 1] |
+| method | chọn token nào để tính lại |
 |---|---|
-| `exact_match` (default) | Final answer equals any reference after case-folding and whitespace normalization; punctuation is retained. |
-| `choice` | An extracted A/B/C/D choice equals a reference; explicit answer statements take precedence, ambiguous choices fail. |
-| `reference_coverage` | Fraction of reference strings present in the final answer, ignoring case and normalizing whitespace. |
-| `contains_any` | Any reference string occurs in the normalized final answer. |
+| `full` | không tái sử dụng: prefill dày toàn prompt, không connector |
+| `prophetkv` | ProphetKV: các hàng câu hỏi dò cache cũ qua mọi layer; top-k theo attention trung bình |
+| `cacheblend` | CacheBlend (code tác giả, `check_layers=[1]`): tính lại layer 0–1 cho mọi token; top-k theo độ lệch value layer 1 |
+| `treekv` | của ta: dò từ token câu hỏi đầu tiên tới hết prompt; cây Cartesian-min trên độ liên kết ghi lúc dựng chunk; top-k theo nhu cầu; 4 token đầu mỗi chunk (S4) bắt buộc và **tính trong ngân sách**; question mask + RMASK khi tính lại |
 
-Accuracy is **100 × mean per-prompt score** among completed prompts with references.
-Unannotated prompts retain TTFT and token statistics, use subtask `unlabeled` if no
-label is supplied, and show accuracy **N/A** rather than an invented score. These
-are explicit scoring rules, not automatic benchmark-specific evaluators.
+Ngân sách: `floor(ratio × eligible)` token, `eligible` = mọi token ngữ cảnh tái sử dụng (chunk 0 là tiền tố
+chính xác, không tính). Hậu tố luôn được tính. Tập chọn cố định một lần trước layer 0, rồi được tính lại ở
+mọi layer với attention nhân quả theo vị trí gốc (kernel FA2 ragged-positions của Hieu,
+`ucm/sparse/prophetkv/causal_fa2_kernel.py`).
 
-Accuracy uses only the final answer, excluding reasoning. Thinking and answer
-lengths count the actual generated token IDs, including whitespace tokens and
-excluding `<think>`, `</think>` and other special/control tokens. Their sum plus
-control tokens equals total generated output tokens. Native thinking that starts
-in the prompt is handled; a response stopped before `</think>` has no answer tokens
-and is marked unfinished. TTFT remains time to the first generated token (including
-thinking), with reporting/scoring outside the measured generation interval.
-Per-prompt `result.json` retains the extracted answer, score, scoring rule, references,
-subtask and all token counts. Warmup and priming never enter aggregates.
+### Độ trung thành với code gốc
 
-Persistent-setup GPU validation remains pending assigned devices. The following
-opt-in matrix prepares at least two supplied prompts once, repeats setup to verify
-reuse, runs two ProphetKV ratios, both selective interfaces, baseline and a subset,
-and compares outputs and selection diagnostics with fresh single-input construction.
-It hashes setup artifacts after each run to verify survival through retirement.
-This is an expensive validation sweep; input tokens are preserved and generation
-is made deterministic with a one-token cap.
+- **ProphetKV** lấy từ code UCM của tác giả (`ucm/sparse/prophetkv`, giấy phép MIT trong `licenses/`).
+- **CacheBlend** theo `blender.py` của LMCache v0.3.3 và fork vLLM của bài báo: layer 0 tính lại cho mọi token
+  ngữ cảnh, K/V tươi layer 0 và 1 ghi đè vào cache; điểm = Σ_{head,dim}(V_tươi − V_cũ)² ở layer 1. Khác biệt
+  so với code gốc (đều cần để đặt chung khung đo):
+  1. mask nhân quả theo vị trí gốc (code status-2 của bài dùng mask bottom-right);
+  2. hậu tố không bao giờ là ứng viên (luôn được tính);
+  3. token được chọn được tính lại cả ở layer 0–1 (thừa một ít, không đổi kết quả chọn);
+  4. top-k ổn định (argsort ổn định) thay vì `torch.topk`, để kiểm chứng tái lập được.
+- **TreeKV**: mask chỉ thuộc về TreeKV; decode không mask.
 
-```bash
-"$PYTHON_BIN" tests/gpu_persistent_setup.py --model "$MODEL_PATH" \
-  --inputs inputs/prompt-a.json inputs/prompt-b.json \
-  --output outputs/setup-gpu-validation \
-  --gpu-uuids GPU-uuid1 GPU-uuid2 GPU-uuid3 GPU-uuid4
-```
+## Cài đặt
 
-## Algorithm and outputs
-
-The runtime constructs independent context chunks (4096-token default),
-reuses the exact first chunk, and leaves the complete question in a fresh
-suffix of at least 256 tokens. Scoring averages attention across question
-queries, heads, chosen layers and TP ranks, with softmax over all context
-keys. The budget selects `floor(eligible_tokens × ratio)` positions, breaking
-ties by ascending position. Selective probing propagates the suffix through
-preceding layers; choosing fewer scoring layers does not remove model layers
-from inference. All 64 cached layers are aligned before recomputation.
-
-Cached requests reserve the full prompt's KV slots before loading. The complete
-context loads and aligns once; one global probe reads the full saved question
-suffix before any selected context token is repaired. Its scores and selection
-persist across every prefill step. Long suffix projection and attention-query
-work is tiled into batches of at most 16384, using query-weighted score means
-and full-context normalization. This still requires retaining suffix state.
-
-Each step repairs the selected positions and fresh suffix positions within its
-original range. The attention key range ends at that step's endpoint, with
-original-position causality. Empty repair ranges advance scheduler progress
-without a model forward; partial prefills never sample a token. A final one-token
-prefill is handled as prefill. Continuations retain full block mappings and never
-reload or rotate cached KV. Unsupported preemption fails explicitly; completion,
-cancellation and retirement release request state.
-
-Each run verifies committed cache shards before reuse, replays selection on
-every rank, checks exact coverage across all steps for all 64 recomputed layer
-sets (including empty sets, with no missing or duplicate positions), and retires
-transfers before retiring requests. Legacy runs delete their temporary cache;
-collection runs preserve setup KV. `result.json` contains predictions, token IDs,
-finish reason, input hash, scoring layers, configuration and separate timings.
-TTFT includes all measured prefill steps and probing/recomputation, but excludes
-model loading, warmup, offline cache construction and priming. Router total TTFT
-also includes its routing-required export, features, retirement, decision and TP
-synchronization; post-answer validation/export remain outside TTFT.
-`diagnostics.json` retains global scores, per-layer positions, and scheduled/
-recomputed counts for every prefill step. Collection runs add
-the per-prompt scoring and aggregation described above; legacy single-input runs
-retain their existing output schema.
-
-## CPU checks
+Linux + CUDA, Python 3.10, **vLLM 0.9.2, torch 2.7.0, transformers 4.53.2, uc-manager 0.3.0**
+(`runner.config.VERSIONS`; runner từ chối chạy nếu lệch).
 
 ```bash
-CUDA_VISIBLE_DEVICES='' "$PYTHON_BIN" -m unittest discover -s tests -v
+# cu126: Ampere/Ada/Hopper. cu128: Blackwell (sm_120).
+bash scripts/setup_ucm_env.sh cu126 /path/to/envs/ucm092 $(which conda) --ucm-sdist /usr/local/cuda-12.6
+# hoặc dùng bản uc-manager đã build sẵn (site-packages tarball):
+bash scripts/setup_ucm_env.sh cu128 /path/to/envs/ucm092 $(which conda) --ucm-tar ucm_site_packages.tgz
 ```
 
-Persistent setup tests cover raw/imported collections, deduplication, subsets,
-compatibility, output-cap reuse, interrupted builds, incomplete TP shards, locks,
-read-only stores, baseline isolation, sequential engine reuse and CLI dry runs.
-Aggregation tests cover per-prompt scorers, native/truncated thinking, control-token
-accounting, subtask/overall weighting, live updates and final-publication gates.
-The chunked-prefill regressions cover configuration isolation, prompts below/at/above 16K, final one-token
-prefill, zero-selection ranges, 0/100% masks, suffix crossings, both selective
-interfaces, TP replay, real worker/connector state transitions, cancellation,
-complete cache hits, one-time alignment, bounded probe tiling and query weighting.
-A deterministic multilayer causal reference compares chunked repair with a single
-forward. CPU tests also exercise the patched runner's empty/no-sampling path.
+`scripts/env/ucm092.common.txt` ghim các gói còn lại; `requirements.txt` chỉ ghi ba gói chính.
+Repo này cung cấp runtime Python và các patch vLLM trong tiến trình; thư viện native (`ucmpcstore`) đến từ
+uc-manager đã cài. Không sửa env đã cài.
 
-A focused GPU check on 2026-09-26 completed **six validated measurements** on
-two NIAH single-3 prompts of exactly 64000 tokens. All three modes retrieved both
-UUIDs correctly. Mean TTFT was 28.581s (baseline), 8.655s (all-layer ProphetKV20)
-and 8.138s (selective ProphetKV20, layers 45/48/50/56/58). It used BF16 TP4,
-16384-token prefill steps and an explicitly approved **test-only 64256-token KV
-allocation**; the complete YaRN4 RoPE table remained 131072 positions. All ranks
-passed selection/coverage/retirement checks and all experiment processes exited.
-Local artifacts: `outputs/niah-single3-64000-2samples-20260926/comparison.md`.
-TTFT excludes construction, priming and cleanup; two samples are a limited check.
+## Model hỗ trợ (`runner/profiles.py`)
 
-Full-window GPU validation and 0/100% GPU controls remain **pending**. After
-explicitly assigning suitable devices, this opt-in matrix runs eight independent
-engines on one prepared multi-step prompt (all
-three modes, 0/20/100% repair, and both selective interfaces). It preserves all
-input tokens and uses a one-token deterministic output cap. Each run checks all
-ranks, exact coverage, cache retirement and the 16K scheduling limit; the matrix
-also compares the 100% repair first token against baseline.
+| profile | checkpoint | cửa sổ engine | ghi chú |
+|---|---|---|---|
+| `qwen3-4b-instruct-2507` | Qwen3-4B-Instruct-2507 | 73 728 | RoPE gốc |
+| `llama-3.1-8b-instruct` | Llama-3.1-8B-Instruct | 73 728 | RoPE llama3 gốc |
+| `qwen3-32b` | Qwen3-32B | 131 072 | YaRN 4× |
+
+Profile được nhận từ `config.json` của checkpoint. `--max-model-len` đổi cửa sổ (LongBench v2: 116 736).
+Bộ nhớ: Llama-8B ở 64K cần card ≥ 32 GB với TP1; LongBench v2 (≤ 114 688 token vào) cần ≥ 32 GB cho Qwen3-4B,
+và TP2 cho Llama-8B.
+
+## Chuẩn bị dữ liệu
+
+Layout "plain": không chèn dấu chunk; ranh giới là metadata. Ngữ cảnh kết thúc ở
+`min(token câu hỏi đầu, len − 256)` làm tròn xuống bội 64; chunk dài đúng `C` (chunk cuối ≤ `C`);
+hậu tố ≥ 256 token và chứa trọn câu hỏi. Token id và hậu tố giống hệt nhau giữa các chunk size.
 
 ```bash
-"$PYTHON_BIN" tests/gpu_chunked_prefill.py --model "$MODEL_PATH" \
-  --input inputs/prompt.json --output outputs/gpu-validation \
-  --gpu-uuids GPU-uuid1 GPU-uuid2 GPU-uuid3 GPU-uuid4
+export CUDA_VISIBLE_DEVICES=
+python scripts/prepare_ruler.py --data RULER/data/<qwen|llama-3>/65536 --model MODEL --chunk-size 4096 \
+    --samples 100 --output prepared/ruler_c4096
+python scripts/prepare_longbench_v2.py --data LongBench-v2/data.json --model MODEL --chunk-size 4096 \
+    --output prepared/longbench_c4096   # mẫu 0-shot chính thức, cắt giữa về 114 688, không thinking, ra 2048
 ```
 
-Use a prompt with over 32768 tokens after the first context chunk and enough
-cached context for an empty 0% repair range. For a GPU final-one-token check,
-use a prepared prompt whose total length minus first-chunk length is congruent
-to 1 modulo 16384. The same ordinary `run` commands and prepared input format
-remain compatible.
+## Chạy
 
-`ucm/sparse/blend/` and the Blend connector are internal reuse infrastructure,
-not an exposed CacheBlend experiment. `provenance.json` identifies extracted
-source files before focused edits. License notices are preserved in `licenses/`.
+```bash
+export CUDA_VISIBLE_DEVICES=GPU-<uuid>          # UUID, đúng --tp card
+PYTHON_BIN=/path/to/envs/ucm092/bin/python bash run.sh sweep \
+    --model MODEL --manifest prepared/ruler_c4096/manifest.jsonl --chunk-size 4096 \
+    --cache-root /big/disk/cache --output runs/qwen_ruler_c4096/s00 --shard 0 --shards 26 \
+    [--methods full prophetkv cacheblend treekv] [--percentages 10 20 30] [--tp 2] [--max-model-len 116736]
+```
 
-For the all-503 LongBench v2 sweep on the supplied eight-A800 server, see
-[scripts/A800_LONGBENCH.md](scripts/A800_LONGBENCH.md). It includes remote paths,
-Git worktree setup, the existing server dataset path, offline CPU preparation,
-UUID-pinned launch commands, the repository middle-truncation adapter, disk
-estimates and runtime scenarios. No archive transfer or dataset download is needed. This launcher uses `run.sh sweep`: construct one
-prompt's KV, reuse it across all 12 cached configurations, then retire and delete
-it before the next prompt. Two TP4 groups retain at most about56GiB of KV payload
-in total. No collection-wide KV setup is needed. `CACHE_ROOT` controls temporary
-storage; live/final per-method reports combine both prompt shards. Its `longbench_v2`
-scoring rule uses the official answer extractor. See `tests/gpu_temporary_sweep.py`
-for the opt-in fresh-construction equivalence check (GPU validation pending).
+Mỗi shard: một engine dày cho `full`, rồi một engine cache cho các method còn lại. Với từng prompt: dựng
+cache tạm của prompt (ngoài TTFT, có ghi độ liên kết cho TreeKV), rồi mỗi cấu hình: một request **prime**
+(1 token) và một request **đo**; xoá cache khi xong prompt. Mỗi kết quả đo được kiểm chứng trên CPU
+(`runner/verify.py`): phát lại top-k từ điểm đã xuất (ProphetKV/CacheBlend), kiểm S4 ⊆ chọn và đúng ngân
+sách (TreeKV), kiểm từng layer ở từng bước prefill tính lại đúng tập đã chọn.
 
-For the L20 server's eight-task RULER experiment (100 samples/task, exactly64000
-formatted input tokens, thinking/output16384, baseline plus nine ratios for each
-ProphetKV mode), use [scripts/L20_RULER_64000.md](scripts/L20_RULER_64000.md).
-It provides Git-based deployment, official asset downloads, CPU preparation,
-UUID-pinned launch commands, and combined live/final per-task reports for15200
-measurements. Temporary KV is built once per prompt and deleted after all18 cached
-configurations. No environment installation or archive transfer is required.
+Nhiều shard trên nhiều GPU: `scripts/queue_worker.sh QUEUE ROOT GPU_UUID [TP]` (claim nguyên tử, mỗi shard
+chạy đúng một lần, đánh dấu done/failed). Gộp bảng: `python scripts/collect.py ROOT/<bảng> --manifest ...
+[--final]` (kiểm các shard cùng định danh sweep, mỗi prompt đo đúng một lần; ra accuracy theo subtask và
+TTFT ghép cặp, tăng tốc so với full).
 
-For an interrupted A800/L20 sweep with completed baselines, see
-[ProphetKV-only continuation](scripts/RESUME_PROPHETKV.md). Existing launchers
-can stop the owned sweep and resume only missing vanilla results while retaining
-completed baseline, ProphetKV and discontinued selective artifacts.
+Kết quả mỗi ô: `OUT/<cấu hình>/<chỉ số prompt>/{result,diagnostics}.json`; tổng hợp sống trong
+`OUT/<cấu hình>/live_aggregation.*`.
 
-A800/L20 launchers automatically load server paths and settings from a local
-Git-ignored `.env`. Copy `.env.example` and keep the original run paths when
-resuming. See [server configuration and update commands](scripts/SERVER_ENV.md).
+## Kiểm thử
 
-Use `counts` on either launcher for a quick saved-result count. Resume prints these
-counts before checking inputs. Set `RESUME_VALIDATION=fast` in `.env` to trust prior
-saved diagnostic validation and skip its repeated replay/hashing; new answers
-still receive full validation. Use `full` for the complete saved-diagnostic audit.
-
-Reusable RULER collection and task-independent tree routers are documented in
-[scripts/RULER_CORPUS_COLLECTION.md](scripts/RULER_CORPUS_COLLECTION.md),
-[scripts/RULER_CORPUS_TRAINING.md](scripts/RULER_CORPUS_TRAINING.md), and
-[scripts/TREE_INFERENCE.md](scripts/TREE_INFERENCE.md). The new corpus defaults to
-nocache plus all64 1/20/40%, supports partial collection and versioned pooled
-training, and exports individual trees for RULER or LongBench v2 inference on
-A800/L20. This is separate from the frozen 1/20/50% router workflow. CPU verification
-is separate from GPU acceptance; no GPU launch is implied by these interfaces.
+```bash
+python -m unittest discover -s tests     # CPU
+```
