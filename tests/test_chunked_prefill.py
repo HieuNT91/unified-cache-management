@@ -351,7 +351,7 @@ class ReadinessTests(unittest.TestCase):
             root=Path(directory)
             (root/'config.json').write_text(json.dumps(dict(num_attention_heads=2,
                 num_key_value_heads=2,hidden_size=4,num_hidden_layers=2)))
-            args=NS(model_path=root,tensor_parallel_size=2,cache_dir=root/'cache',hash_seed='seed')
+            args=NS(model_path=root,tensor_parallel_size=2,cache_dir=root/'cache')
             tokens=list(range(64))
             meta=[f'{root}:2:torch.bfloat16:{rank}'.encode() for rank in range(2)]
             def hashed(m,value):
@@ -364,11 +364,11 @@ class ReadinessTests(unittest.TestCase):
                 path.parent.mkdir(parents=True,exist_ok=True)
                 path.write_bytes(bytes(64*1*2*2*2*2))
                 files.append(path)
-            result=verify_cache(args,[tokens])
+            result=verify_cache(args,[('seed',tokens)])
             self.assertEqual(result['verified_shards'],2)
             files[1].write_bytes(b'incomplete')
             with self.assertRaisesRegex(RuntimeError,'Cache incomplete'):
-                verify_cache(args,[tokens])
+                verify_cache(args,[('seed',tokens)])
 
 
 class RunnerControlTests(unittest.TestCase):

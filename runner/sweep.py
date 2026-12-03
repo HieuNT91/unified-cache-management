@@ -75,19 +75,21 @@ class PromptCache:
         from runner.identity import BlockHasher, block_keys, shard_name
         from ucm.sparse.prophetkv.lifecycle import seed_value
         self.cache, self.tp = Path(cache), tp
-        self.chunks = list(dict.fromkeys(tuple(sample['token_ids'][a:b]) for a,b in
-                           zip(sample['boundaries'][:-2], sample['boundaries'][1:-1])))
+        # Every chunk position is populated and keyed separately, identical chunks included (see seed_value).
+        self.chunks = [tuple(sample['token_ids'][a:b]) for a, b in
+                       zip(sample['boundaries'][:-2], sample['boundaries'][1:-1])]
+        self.seeded = [(seed_value(namespace, i), chunk) for i, chunk in enumerate(self.chunks)]
         self.args = SimpleNamespace(model_path=model, tensor_parallel_size=tp, cache_dir=self.cache,
-            cache_ready_timeout_seconds=600, hash_seed=seed_value(namespace))
+            cache_ready_timeout_seconds=600)
         hasher = BlockHasher(str(model), tp, 0)
-        keys = {key for chunk in self.chunks for key in block_keys(hasher, chunk, self.args.hash_seed)}
+        keys = {key for seed, chunk in self.seeded for key in block_keys(hasher, chunk, seed)}
         names = [shard_name(key, str(model), tp, rank) for key in keys for rank in range(tp)]
         self.files = {f'kv/{name[:8]}/{name}' for name in names}
         self.before = None
 
     def ready(self):
         from runner.cache import wait_for_cache
-        result = wait_for_cache(self.args, self.chunks)
+        result = wait_for_cache(self.args, self.seeded)
         self.before = self.snapshot()
         actual = {str(p.relative_to(self.cache)) for p in (self.cache/'kv').rglob('*') if p.is_file()}
         if actual != self.files:

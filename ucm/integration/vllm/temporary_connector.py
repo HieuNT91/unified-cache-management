@@ -42,8 +42,11 @@ class TemporaryBlendConnector(UCMBlendConnector):
             return min(meta.pc_hit_block_num * self.block_size, request.num_tokens - 1), False
         if self.requests_blend_meta:
             raise RuntimeError('Previous scheduler request not retired')
-        self._seed = self.request_hasher(seed_value(namespace_from_id(request.request_id)))
         phase, bounds = request_phase(request.request_id, self.temporary_layouts)
+        self._namespace = namespace_from_id(request.request_id)
+        # A populate request is chunk <index> of its prompt; a read request hashes each chunk with its own seed.
+        self._seed = (self.request_hasher(seed_value(self._namespace, int(request.request_id.rsplit(':', 1)[1])))
+                      if phase == 'populate' else None)
         self.temporary_readonly = phase == 'read'
         self.setup_boundaries = bounds if self.temporary_readonly else None
         if self.temporary_readonly and bounds[-1] != request.num_prompt_tokens:
@@ -66,8 +69,9 @@ class TemporaryBlendConnector(UCMBlendConnector):
         # Frozen boundaries avoid delimiter heuristics and accidental prefix matches across independently
         # constructed (possibly identical) chunks.
         chunks, keys = [], []
-        for start, end in zip(self.setup_boundaries[:-2], self.setup_boundaries[1:-1]):
-            hashes = self.generate_hash(self.block_size, tokens[start:end], self._seed)
+        for index, (start, end) in enumerate(zip(self.setup_boundaries[:-2], self.setup_boundaries[1:-1])):
+            seed = self.request_hasher(seed_value(self._namespace, index))
+            hashes = self.generate_hash(self.block_size, tokens[start:end], seed)
             chunks.append(ChunkMetaData(start_token_dix=start, chunk_tokens_len=end - start,
                 start_blk_idx=start // self.block_size, chunk_blks_len=(end - start) // self.block_size,
                 chunk_blks_hash=hashes, cached_start_position=0))

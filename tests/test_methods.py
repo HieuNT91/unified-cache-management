@@ -136,6 +136,24 @@ class TreeBudgetTests(unittest.TestCase):
             np.testing.assert_allclose(need, [expected[t] for t in range(n)])
 
 
+class ChunkKeyTests(unittest.TestCase):
+    def test_identical_chunks_never_share_a_block_file(self):
+        # UCM 0.3.0's store merges reads of one file within a load, so a block file loaded into two GPU blocks
+        # is read short; every chunk position must have its own keys, identical chunks included.
+        from runner.sweep import PromptCache
+        from ucm.sparse.prophetkv.lifecycle import seed_value
+        filler = list(range(1000, 1128))
+        ids = list(range(128)) + filler * 3 + list(range(5000, 5300))
+        b = [0, 128, 256, 384, 512, 812]
+        sample = dict(token_ids=ids, boundaries=b)
+        cache = PromptCache('/tmp/unused', '/m', 1, 'a' * 32, sample)
+        self.assertEqual(len(cache.chunks), 4)                 # no deduplication of the three filler chunks
+        self.assertEqual(len(cache.files), 4 * 2)              # 4 chunks x 2 blocks, all distinct
+        self.assertNotEqual(seed_value('a' * 32, 1), seed_value('a' * 32, 2))
+        with self.assertRaises(ValueError):
+            seed_value('a' * 32, '1')
+
+
 class ReplayTests(unittest.TestCase):
     def events(self, method, ratio, selected, scores, b, **extra):
         length = b[-1]

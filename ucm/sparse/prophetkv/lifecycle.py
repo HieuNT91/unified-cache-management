@@ -9,9 +9,13 @@ def namespace_from_id(request_id):
     return namespace
 
 
-def seed_value(namespace):
+def seed_value(namespace, chunk):
+    """Hash seed of one chunk position of one prompt. Every chunk position has its own keys, so identical chunks
+    (repeated filler text) never share a block file: UCM 0.3.0's store merges reads of one file within a load."""
     namespace_from_id(namespace + ':seed')
-    return ('UCM_HASH_SEED', 'treekv-temporary-v1', namespace)
+    if type(chunk) is not int or chunk < 0:
+        raise ValueError('Chunk index must be a nonnegative integer')
+    return ('UCM_HASH_SEED', 'treekv-temporary-v2', namespace, chunk)
 
 
 class TrackedStore:
