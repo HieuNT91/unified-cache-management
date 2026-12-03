@@ -1,0 +1,190 @@
+"""CPU tests: method registry, plain layout, model profiles, TreeKV budget, selection replay of every method."""
+import copy
+import math
+import types
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from runner.config import METHODS, configurations, engine_config, validate_sample
+from runner.layout import boundaries, context_end
+from runner.profiles import profile_of
+from runner.verify import verify_diagnostics
+
+NS = types.SimpleNamespace
+
+
+class RegistryTests(unittest.TestCase):
+    def test_configurations(self):
+        names = [c['name'] for c in configurations()]
+        self.assertEqual(names, ['full'] + [f'{m}-{p}' for m in METHODS[1:] for p in (10, 20, 30)])
+        self.assertEqual([c['name'] for c in configurations(['treekv'], [20])], ['treekv-20'])
+        for bad in (['nope'], ['full', 'full'], []):
+            with self.assertRaises(ValueError):
+                configurations(bad)
+        with self.assertRaises(ValueError):
+            configurations(percentages=[0])
+
+    def test_engine_config(self):
+        full = engine_config('/m', 'qwen3-4b-instruct-2507', cached=False)
+        self.assertNotIn('kv_transfer_config', full)
+        self.assertEqual((full['max_model_len'], full['max_num_batched_tokens'], full['block_size']), (73728, 16384, 64))
+        self.assertFalse(full['enable_prefix_caching'])
+        cached = engine_config('/m', 'llama-3.1-8b-instruct', cached=True, cache_dir='/c', window=116736,
+                               transfer_buffers=2048, record_link_strength=True)
+        extra = cached['kv_transfer_config']['kv_connector_extra_config']
+        self.assertEqual(cached['max_model_len'], 116736)
+        self.assertEqual(extra['ucm_connectors'][0]['ucm_connector_config']['buffer_number'], 2048)
+        sparse = extra['ucm_sparse_config']['ProphetKV']
+        self.assertEqual((sparse['chunk_end_token_id'], sparse['record_link_strength']), (-1, True))
+        self.assertNotIn('rope_scaling', cached)
+        self.assertEqual(engine_config('/m', 'qwen3-32b', cached=False)['rope_scaling']['factor'], 4.0)
+        with self.assertRaises(ValueError):
+            engine_config('/m', 'qwen3-4b-instruct-2507', cached=True)
+
+
+class LayoutTests(unittest.TestCase):
+    def test_boundaries_share_context_end_across_chunk_sizes(self):
+        length, question = 64631, 64538
+        small, large = boundaries(length, question, 512), boundaries(length, question, 4096)
+        self.assertEqual(small[-2:], large[-2:])
+        self.assertEqual(context_end(length, question), 64320)  # min(question, length - 256) rounded down to 64
+        self.assertTrue(all(b % 64 == 0 for b in small[:-1]))
+        self.assertEqual(small[:3], [0, 512, 1024])
+        self.assertGreaterEqual(length - small[-2], 256)
+        self.assertLessEqual(small[-2], question)
+        # A question far from the end still leaves the whole question in the suffix.
+        b = boundaries(70000, 60001, 4096)
+        self.assertEqual(b[-2], 59968)  # 60001 rounded down to a 64-token block
+        with self.assertRaises(ValueError):
+            boundaries(1000, 900, 4096)
+        with self.assertRaises(ValueError):
+            boundaries(70000, 60001, 100)
+
+    def sample(self, chunk=512):
+        ids = list(range(5000))
+        return dict(token_ids=ids, boundaries=boundaries(5000, 4900, chunk), chunk_size=chunk, layout='plain',
+                    question_positions=list(range(4900, 4950)), thinking=False, max_output_tokens=32)
+
+    def test_validate_sample(self):
+        validate_sample(self.sample(), 8192, 512)
+        with self.assertRaises(ValueError):
+            validate_sample(self.sample(), 8192, 4096)  # chunk size mismatch
+        with self.assertRaises(ValueError):
+            validate_sample(self.sample(), 5010, 512)   # prompt + output exceeds the window
+        leaked = self.sample(); leaked['answers'] = ['x']
+        with self.assertRaises(ValueError):
+            validate_sample(leaked, 8192, 512)
+        early = self.sample(); early['question_positions'] = [100]
+        with self.assertRaises(ValueError):
+            validate_sample(early, 8192, 512)
+
+
+class ProfileTests(unittest.TestCase):
+    def test_three_checkpoints(self):
+        qwen4 = dict(model_type='qwen3', num_hidden_layers=36, hidden_size=2560, max_position_embeddings=262144)
+        qwen32 = dict(model_type='qwen3', num_hidden_layers=64, hidden_size=5120, max_position_embeddings=40960)
+        llama = dict(model_type='llama', num_hidden_layers=32, hidden_size=4096, max_position_embeddings=131072,
+                     rope_scaling=dict(rope_type='llama3', factor=8.0))
+        self.assertEqual(profile_of(qwen4)[0], 'qwen3-4b-instruct-2507')
+        self.assertEqual(profile_of(qwen32)[0], 'qwen3-32b')
+        self.assertEqual(profile_of(llama)[0], 'llama-3.1-8b-instruct')
+        for bad in (dict(qwen4, max_position_embeddings=40960), dict(llama, model_type='mistral'),
+                    dict(qwen4, quantization_config={'bits': 4})):
+            with self.assertRaises(ValueError):
+                profile_of(bad)
+
+
+class TreeBudgetTests(unittest.TestCase):
+    def sparse(self, ratio, b):
+        tokens = list(range(b[-1]))
+        store = {hash(tuple(tokens[a:z])): np.random.default_rng(a).random(z - a) for a, z in zip(b[1:-2], b[2:-1])}
+        return NS(ratio=ratio, link_store=store, prompt_token_ids=tokens)
+
+    def test_forced_tokens_are_inside_the_budget(self):
+        from ucm.sparse.prophetkv import runtime
+        b = (0, 64, 128, 192, 256, 512)
+        scores = torch.rand(256)
+        with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
+            eligible, selected, extra = runtime.tree_selection(self.sparse(.25, b), scores, b)
+            self.assertEqual(len(eligible), 192)
+            self.assertEqual(len(selected), math.floor(192 * .25))
+            self.assertEqual(extra['forced'], [64, 65, 66, 67, 128, 129, 130, 131, 192, 193, 194, 195])
+            self.assertTrue(set(extra['forced']) <= set(selected.tolist()))
+            self.assertEqual(selected.tolist(), sorted(set(selected.tolist())))
+            with self.assertRaisesRegex(ValueError, 'forced'):
+                runtime.tree_selection(self.sparse(.05, b), scores, b)  # 9 < 12 forced
+
+    def test_tree_need_matches_brute_force(self):
+        from ucm.sparse.prophetkv.selection import tree_need
+        rng = np.random.default_rng(0)
+        for n in (1, 2, 7, 30):
+            s, u = rng.random(n), rng.random(n)
+            s[0] = -np.inf
+            need = tree_need(s, u)
+
+            def brute(a, z, best):  # node [a, z): split at the weakest inner gap, leftmost on ties
+                d = u[a:z].mean()
+                best = max(best, d)
+                if z - a == 1:
+                    return {a: max(u[a], best)}
+                k = min(range(a + 1, z), key=lambda i: (s[i], i))
+                return {**brute(a, k, best), **brute(k, z, best)}
+            expected = brute(0, n, -np.inf)
+            np.testing.assert_allclose(need, [expected[t] for t in range(n)])
+
+
+class ReplayTests(unittest.TestCase):
+    def events(self, method, ratio, selected, scores, b, **extra):
+        length = b[-1]
+        event = dict(kind='selection', method=method, ratio=ratio, scores=scores, selected_positions=selected,
+                     alignment_count=4, **extra)
+        events = [event]
+        required = selected + list(range(b[-2], length))
+        for start in range(b[1], length, 16384):
+            stop = min(start + 16384, length)
+            positions = [p for p in required if start <= p < stop]
+            events.append(dict(kind='prefill_step', start=start, end=stop, scheduled_tokens=stop - start,
+                               recomputed_tokens=len(positions), no_forward=not positions,
+                               prefill_complete=stop == length))
+            events.extend(dict(kind='layer_counts', layer=f'model.layers.{i}.self_attn.attn', start=start, end=stop,
+                               selected_positions=positions, selected_set_verified=True, projection_tokens=len(positions),
+                               attention_tokens=len(positions), ffn_tokens=len(positions)) for i in range(4))
+        return [dict(rank=0, diagnostics=events)]
+
+    def test_topk_methods_replay(self):
+        b = [0, 64, 128, 192, 600]
+        scores = [float((i * 37) % 11) for i in range(128)]
+        for method in ('prophetkv', 'cacheblend'):
+            order = sorted(range(128), key=lambda i: (-scores[i], i))[:25]
+            selected = sorted(i + 64 for i in order)
+            workers = self.events(method, .2, selected, scores, b)
+            self.assertEqual(verify_diagnostics(workers, dict(boundaries=b), method, .2, 1, 4), selected)
+            wrong = copy.deepcopy(workers)
+            wrong[0]['diagnostics'][0]['selected_positions'] = selected[1:] + [127]
+            with self.assertRaises(RuntimeError):
+                verify_diagnostics(wrong, dict(boundaries=b), method, .2, 1, 4)
+            with self.assertRaises(RuntimeError):
+                verify_diagnostics(workers, dict(boundaries=b), 'treekv' if method == 'prophetkv' else 'prophetkv',
+                                   .2, 1, 4)
+
+    def test_treekv_replay_requires_forced_inside_budget(self):
+        b = [0, 64, 128, 192, 600]
+        forced = [64, 65, 66, 67, 128, 129, 130, 131]
+        selected = sorted(forced + list(range(140, 157)))  # 25 = floor(128 * .2)
+        workers = self.events('treekv', .2, selected, [1.] * 128, b, forced=forced, budget=25)
+        verify_diagnostics(workers, dict(boundaries=b), 'treekv', .2, 1, 4)
+        over = self.events('treekv', .2, sorted(forced + list(range(140, 158))), [1.] * 128, b, forced=forced,
+                           budget=26)
+        with self.assertRaisesRegex(RuntimeError, 'TreeKV'):
+            verify_diagnostics(over, dict(boundaries=b), 'treekv', .2, 1, 4)
+        missing = self.events('treekv', .2, sorted(forced[1:] + list(range(140, 158))), [1.] * 128, b,
+                              forced=forced, budget=25)
+        with self.assertRaisesRegex(RuntimeError, 'TreeKV'):
+            verify_diagnostics(missing, dict(boundaries=b), 'treekv', .2, 1, 4)
+
+
+if __name__ == '__main__':
+    unittest.main()
