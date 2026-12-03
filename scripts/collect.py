@@ -4,11 +4,13 @@
     python scripts/collect.py TABLE_DIR --manifest MANIFEST [--final]
 
 TABLE_DIR holds one directory per shard (each written by `run.sh sweep --shard k --shards N --output
-TABLE_DIR/<shard>`, directory names are free). Shards must agree on the sweep identity (inputs, manifest, model,
-runtime versions, configurations, window, chunk size, shard count) and each (configuration, prompt) must be measured
-exactly once. Without --final the tables cover the prompts measured so far, and the paired columns cover only the
+TABLE_DIR/<shard>`, directory names are free; directories under a name containing _quarantine are ignored). Shards
+may split the configurations (e.g. full and the cached methods as separate shard sets) but must agree on everything
+else (inputs, manifest, model, runtime code, window, chunk size, TP), and each (configuration, prompt) must be
+measured exactly once. Without --final the tables cover the prompts measured so far, and the paired columns cover only the
 prompts every configuration has finished; --final requires every shard complete and every prompt measured.
-Writes TABLE_DIR/tables.{md,json}.
+--full-from TABLE --full-manifest M takes `full` from a sibling table (another chunk size of the same prompts on
+the same machine) after checking that every prompt's token IDs agree. Writes TABLE_DIR/tables.{md,json}.
 """
 import argparse
 import json
@@ -22,23 +24,33 @@ from runner.reporting import aggregate, evaluation_metadata  # noqa: E402
 
 
 def load(table, manifest, final):
+    """Shards may split the configurations (full and the cached methods run as separate shards); they must agree on
+    everything else (inputs, manifest, model, runtime code, window, chunk size, TP)."""
     rows = manifest_entries(manifest)
     expected = [dict(prompt_id=r['id'], subtask=evaluation_metadata({}, r)['subtask']) for r in rows]
-    plans, shards = {}, set()
+    common, groups, complete = set(), {}, 0
     for plan_path in sorted(table.glob('*/group-*/plan.json')):
         if '_quarantine' in str(plan_path.relative_to(table)):
             continue
         plan = json.loads(plan_path.read_text())
-        plans.setdefault(plan['identity'], []).append(plan_path)
-        if plan['shard'] in shards:
-            raise RuntimeError(f'Shard {plan["shard"]} appears twice ({plan_path})')
-        shards.add(plan['shard'])
-        count, configs = plan['shards'], [c['name'] for c in plan['configurations']]
-    if len(plans) != 1:
-        raise RuntimeError(f'Shards disagree on the sweep identity: {list(plans.values())}')
-    complete = [p for p in next(iter(plans.values())) if (p.parent / 'complete.json').exists()]
-    if final and (shards != set(range(count)) or len(complete) != count):
-        raise RuntimeError(f'{len(complete)}/{count} shards complete')
+        spec = {k: v for k, v in plan['identity_spec'].items() if k not in ('configs', 'shards')}
+        common.add(json.dumps(spec, sort_keys=True))
+        names = tuple(c['name'] for c in plan['configurations'])
+        shards = groups.setdefault(names, dict(count=plan['shards'], seen=set(), complete=0))
+        if plan['shards'] != shards['count'] or plan['shard'] in shards['seen']:
+            raise RuntimeError(f'Shard {plan["shard"]} of {names} repeated or shard counts differ ({plan_path})')
+        shards['seen'].add(plan['shard'])
+        shards['complete'] += (plan_path.parent / 'complete.json').exists()
+    if len(common) != 1:
+        raise RuntimeError(f'{len(common)} different sweep identities (inputs/model/code/window/chunk/TP) in {table}')
+    order = ['full'] + [f'{m}-{p}' for m in ('prophetkv', 'cacheblend', 'treekv') for p in range(1, 101)]
+    configs = sorted({n for names in groups for n in names}, key=order.index)
+    if len(configs) != sum(len(names) for names in groups):
+        raise RuntimeError('A configuration appears in two shard groups')
+    done = sum(g['complete'] for g in groups.values())
+    count = sum(g['count'] for g in groups.values())
+    if final and (done != count or any(g['seen'] != set(range(g['count'])) for g in groups.values())):
+        raise RuntimeError(f'{done}/{count} shards complete')
     records = {name: {} for name in configs}
     for path in sorted(table.glob('*/*/*/result.json')):
         rel = path.relative_to(table)
@@ -48,7 +60,7 @@ def load(table, manifest, final):
         if record['config'] != rel.parts[1] or record['prompt_id'] in records[rel.parts[1]]:
             raise RuntimeError(f'Duplicate or misplaced result: {path}')
         records[rel.parts[1]][record['prompt_id']] = record
-    return expected, configs, records, len(complete), count
+    return expected, configs, records, done, count
 
 
 def summarize(expected, configs, records, final):
@@ -97,8 +109,25 @@ def main():
     parser.add_argument('table', type=Path)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--final', action='store_true')
+    parser.add_argument('--full-from', type=Path, help='take full from this table (same machine, same token IDs)')
+    parser.add_argument('--full-manifest', type=Path, help='manifest of the --full-from table')
     args = parser.parse_args()
     expected, configs, records, done, count = load(args.table, args.manifest, args.final)
+    if args.full_from:
+        # Full prefill does not depend on the chunk size: reuse the sibling table's full after checking that
+        # every prompt has the same token IDs in both preparations.
+        if 'full' in configs or not args.full_manifest:
+            raise ValueError('--full-from needs --full-manifest and a table without its own full')
+        mine = {r['id']: json.loads(r['prepared'].read_text())['prompt_sha256'] for r in manifest_entries(args.manifest)}
+        theirs = {r['id']: json.loads(r['prepared'].read_text())['prompt_sha256']
+                  for r in manifest_entries(args.full_manifest)}
+        if mine != theirs:
+            raise RuntimeError('--full-from table was prepared from different prompts')
+        _, other, full, d, c = load(args.full_from, args.full_manifest, args.final)
+        if 'full' not in other:
+            raise RuntimeError('--full-from table has no full results')
+        configs, records = ['full'] + configs, dict(full=full['full'], **records)
+        done, count = done + d, count + c
     reports, paired = summarize(expected, configs, records, args.final)
     text = markdown(args.table, reports, paired, configs, done, count, args.final)
     (args.table / 'tables.md').write_text(text)
