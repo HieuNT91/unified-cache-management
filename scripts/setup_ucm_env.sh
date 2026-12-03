@@ -27,7 +27,12 @@ if [[ $MODE == --ucm-tar ]]; then
 elif [[ $MODE == --ucm-sdist ]]; then
   B=$(mktemp -d); "$PY" -m pip download -q --no-deps --no-binary :all: uc-manager==0.3.0 -d "$B"
   tar -xzf "$B"/uc_manager-0.3.0.tar.gz -C "$B"
-  ( cd "$B/uc_manager-0.3.0" && PATH="$ARG/bin:$PREFIX/bin:$PATH" CUDA_HOME="$ARG" CUDACXX="$ARG/bin/nvcc" PLATFORM=cuda \
+  # The sdist's CMakeLists hard-code CUDA_ROOT=/usr/local/cuda, which may be another CUDA major (CUDA 13 changes
+  # the runtime API signatures it uses): build with the toolkit given here.
+  { grep -rl --include=CMakeLists.txt '/usr/local/cuda' "$B/uc_manager-0.3.0" || true; } | xargs -r sed -i "s#/usr/local/cuda/\{0,1\}#$ARG/#g"
+  # CMake's FindPython takes the newest interpreter on PATH: keep a base conda python out of the build.
+  ( cd "$B/uc_manager-0.3.0" && PATH="$ARG/bin:$PREFIX/bin:/usr/local/bin:/usr/bin:/bin" Python_ROOT_DIR="$PREFIX" \
+      CUDA_HOME="$ARG" CUDACXX="$ARG/bin/nvcc" PLATFORM=cuda \
       "$PY" -m pip install -q --no-build-isolation --no-deps . )
 else
   echo "mode must be --ucm-tar or --ucm-sdist" >&2; exit 1
