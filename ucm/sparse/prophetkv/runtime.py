@@ -270,41 +270,36 @@ def cacheblend(sparse, query_budget=16384):
         name = f'model.layers.{i}.self_attn.attn'
         sparse.connector.wait_for_layer_load(name)
         caches.append(context.no_compile_layers[name].kv_cache[context.virtual_engine])
-    tiles = range(0, n, query_budget)
-    # Layer 0, every context token: fresh K/V into the cache, then causal attention over chunk 0 + fresh context.
-    layer = model.layers[0]
-    hidden = torch.cat([model.get_input_embeddings(ids[a:a + query_budget]) for a in tiles])
-    projected = [project(layer, hidden[a:a + query_budget], None, positions[a:a + query_budget]) for a in tiles]
-    q, k, v, residual = (torch.cat([part[j] for part in projected]) for j in range(4))
-    del projected, hidden
-    caches[0][0, page[b[1]:], offset[b[1]:]] = k
-    caches[0][1, page[b[1]:], offset[b[1]:]] = v
-    del k, v
-    keys, values = caches[0][0, page, offset], caches[0][1, page, offset]
-    next_hidden, next_residual = [], []
-    scale = 1.0 / math.sqrt(head_dim(layer))
-    for a in tiles:
+    # Streamed in query tiles (the prefill step budget vLLM profiled), in position order: tile t's layer-0 rows attend
+    # chunk 0 and the fresh layer-0 K/V of tiles <= t only, so each tile is complete once its own K/V are written.
+    layer0, layer1 = model.layers[0], model.layers[1]
+    scale = 1.0 / math.sqrt(head_dim(layer0))
+    deviation = torch.empty(n, device=device, dtype=torch.float32)
+    for a in range(0, n, query_budget):
         z = min(a + query_budget, n)
-        end = b[1] + z  # rows a..z (positions b1+a..b1+z-1) are the last rows of keys [0, end): bottom-right causal
+        rows = slice(b[1] + a, b[1] + z)  # positions of this tile, as indices into page/offset
+        hidden = model.get_input_embeddings(ids[a:z])
+        q, k, v, residual = project(layer0, hidden, None, positions[a:z])
+        caches[0][0, page[rows], offset[rows]] = k
+        caches[0][1, page[rows], offset[rows]] = v
+        end = b[1] + z  # the tile's rows are the last rows of keys [0, end): bottom-right causal
         cq = torch.tensor([0, z - a], device=device, dtype=torch.int32)
         ck = torch.tensor([0, end], device=device, dtype=torch.int32)
-        out = flash_attn_varlen_func(q[a:z], keys[:end], values[:end], max_seqlen_q=z - a, cu_seqlens_q=cq,
-                                     max_seqlen_k=end, cu_seqlens_k=ck, softmax_scale=scale, causal=True)
-        h, r = finish_layer(layer, out, residual[a:z])
-        next_hidden.append(h); next_residual.append(r)
-    hidden, residual = torch.cat(next_hidden), torch.cat(next_residual)
-    del q, keys, values, next_hidden, next_residual
-    # Layer 1: fresh K/V of every context token; deviation from the stale V; then the fresh K/V replace it.
-    layer = model.layers[1]
-    projected = [project(layer, hidden[a:a + query_budget], residual[a:a + query_budget],
-                         positions[a:a + query_budget]) for a in tiles]
-    k = torch.cat([part[1] for part in projected]); v = torch.cat([part[2] for part in projected])
-    del projected, hidden, residual
-    stale = caches[1][1, page[b[1]:], offset[b[1]:]]
-    deviation = all_reduce(((v - stale) ** 2).sum(dim=(1, 2), dtype=torch.float32))
-    caches[1][0, page[b[1]:], offset[b[1]:]] = k
-    caches[1][1, page[b[1]:], offset[b[1]:]] = v
-    del k, v, stale
+        out = flash_attn_varlen_func(q, caches[0][0, page[:end], offset[:end]], caches[0][1, page[:end], offset[:end]],
+                                     max_seqlen_q=z - a, cu_seqlens_q=cq, max_seqlen_k=end, cu_seqlens_k=ck,
+                                     softmax_scale=scale, causal=True)
+        del q, k, v
+        hidden, residual = finish_layer(layer0, out, residual)
+        del out
+        # Layer 1: fresh K/V; deviation of the fresh value from the stale one; then the fresh K/V replace it.
+        _, k, v, _ = project(layer1, hidden, residual, positions[a:z])
+        del hidden, residual
+        stale = caches[1][1, page[rows], offset[rows]]
+        deviation[a:z] = ((v - stale) ** 2).sum(dim=(1, 2), dtype=torch.float32)
+        caches[1][0, page[rows], offset[rows]] = k
+        caches[1][1, page[rows], offset[rows]] = v
+        del k, v, stale
+    deviation = all_reduce(deviation)
     torch.cuda.synchronize()
     selected = broadcast(select(deviation, b[1], sparse.ratio))
     return deviation, selected, dict(probe_rows=n, probe_seconds=time.perf_counter() - started,
