@@ -70,6 +70,18 @@ class CollectTests(unittest.TestCase):
             collect.machine_of(['GPU-z'], self.machines)
         self.assertEqual(collect.machine_of(['GPU-z'], None), 'all')
 
+    def test_longbench_v1_rescoring_uses_the_official_metric_of_each_task(self):
+        rows = [dict(id='trec-000', prepared='0.json', subtask='trec', references=['Location']),
+                dict(id='hotpotqa-000', prepared='1.json', subtask='hotpotqa', references=['the Eiffel Tower', 'Eiffel'])]
+        self.manifest.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        write(self.tmp / 'prep' / 'classes.json', dict(trec=['Location', 'Other location', 'City'], hotpotqa=None))
+        records = {'full': {'trec-000': dict(prediction='\nOther location\nLocation', accuracy=1.0),
+                            'hotpotqa-000': dict(prediction='The Eiffel tower.', accuracy=0.0)}}
+        collect.rescore_longbench_v1(records, self.manifest)
+        # trec: first line only, and 'Location' inside the matched 'Other location' does not count.
+        self.assertEqual(records['full']['trec-000']['accuracy'], 0.0)
+        self.assertEqual(records['full']['hotpotqa-000']['accuracy'], 1.0)
+
 
 if __name__ == '__main__':
     unittest.main()

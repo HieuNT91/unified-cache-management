@@ -12,7 +12,9 @@ TTFT is only comparable on one machine: --machines maps GPU UUIDs to machine nam
 GPUs belong to), and the paired TTFT/speedup table is computed per machine over the prompts every configuration has
 measured there. Without --final the tables cover the prompts measured so far; --final requires every shard complete
 and every prompt measured. --full-from TABLE --full-manifest M takes `full` from a sibling table (another chunk size
-of the same prompts) after checking that every prompt's token IDs agree. Writes TABLE_DIR/tables.{md,json}.
+of the same prompts) after checking that every prompt's token IDs agree. --longbench-v1 replaces each result's
+accuracy (the runner's placeholder) by the official LongBench v1 score of its prediction (scripts/longbench_v1_metrics,
+classes from classes.json next to the manifest). Writes TABLE_DIR/tables.{md,json}.
 """
 import argparse
 import hashlib
@@ -22,6 +24,7 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runner.common import atomic_json, manifest_entries  # noqa: E402
 from runner.reporting import aggregate, evaluation_metadata  # noqa: E402
 
@@ -84,6 +87,18 @@ def load(table, manifest, final, machines=None):
     return expected, configs, records, done, count
 
 
+def rescore_longbench_v1(records, manifest):
+    """Score every prediction with the official LongBench v1 metric of its task (0-1, max over the references)."""
+    import longbench_v1_metrics
+    classes = json.loads((manifest.parent / 'classes.json').read_text())
+    rows = {r['id']: r for r in manifest_entries(manifest)}
+    for results in records.values():
+        for prompt_id, record in results.items():
+            task = rows[prompt_id]['subtask']
+            record['accuracy'] = longbench_v1_metrics.score(task, record['prediction'], rows[prompt_id]['references'],
+                                                            classes[task])
+
+
 def summarize(expected, configs, records, final):
     """Accuracy over every measured prompt; paired TTFT per machine over the prompts every configuration has
     measured on that machine (a prompt whose configurations ran on different machines is not paired)."""
@@ -141,6 +156,7 @@ def main():
     parser.add_argument('--full-from', type=Path, help='take full from this table (same machine, same token IDs)')
     parser.add_argument('--full-manifest', type=Path, help='manifest of the --full-from table')
     parser.add_argument('--machines', type=Path, help='JSON object mapping GPU UUIDs to machine names')
+    parser.add_argument('--longbench-v1', action='store_true', help='score with the official LongBench v1 metrics')
     args = parser.parse_args()
     machines = json.loads(args.machines.read_text()) if args.machines else None
     expected, configs, records, done, count = load(args.table, args.manifest, args.final, machines)
@@ -157,6 +173,8 @@ def main():
             raise RuntimeError('--full-from table has no full results')
         configs, records = ['full'] + configs, dict(full=full['full'], **records)
         done, count = done + d, count + c
+    if args.longbench_v1:
+        rescore_longbench_v1(records, args.manifest)
     reports, paired = summarize(expected, configs, records, args.final)
     text = markdown(args.table, reports, paired, configs, done, count, args.final)
     (args.table / 'tables.md').write_text(text)
