@@ -77,10 +77,48 @@ class CollectTests(unittest.TestCase):
         write(self.tmp / 'prep' / 'classes.json', dict(trec=['Location', 'Other location', 'City'], hotpotqa=None))
         records = {'full': {'trec-000': dict(prediction='\nOther location\nLocation', accuracy=1.0),
                             'hotpotqa-000': dict(prediction='The Eiffel tower.', accuracy=0.0)}}
-        collect.rescore_longbench_v1(records, self.manifest)
+        collect.rescore_longbench_v1(records, [self.manifest])
         # trec: first line only, and 'Location' inside the matched 'Other location' does not count.
         self.assertEqual(records['full']['trec-000']['accuracy'], 0.0)
         self.assertEqual(records['full']['hotpotqa-000']['accuracy'], 1.0)
+
+    def test_single_chunk_prompts_are_filled_from_full_but_ttft_stays_measured(self):
+        # Full table over p0..p3 (self.manifest); the larger-chunk table measured p0, p1 and left p2, p3 out.
+        self.shard('f0', 0, ['full'], ['GPU-a'], 1, dict(full=10.0))
+        self.shard('f1', 1, ['full'], ['GPU-a'], 1, dict(full=10.0))
+        big = self.tmp / 'big'
+        rows = [dict(id=f'p{i}', prepared=f'../prep/{i}.json', subtask='t', references=['x']) for i in (0, 1)]
+        write(big / 'prep' / 'manifest.jsonl', 0)
+        (big / 'prep' / 'manifest.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        write(big / 'prep' / 'single_chunk.json', [dict(id='p2', reason='too short'), dict(id='p3', reason='x')])
+        for i in (0, 1):
+            write(big / 'prep' / '..' / 'prep' / f'{i}.json', dict(token_ids=[i, i + 1]))
+        table = big / 'table'
+        identity = dict(inputs=['h'], manifest='m2', model='c', runtime={'x': 'y'}, window=10, chunk_size=4096,
+                        tp=1, shards=1, configs=['treekv-10'])
+        write(table / 'c0' / 'group-0' / 'plan.json', dict(identity_spec=identity, gpu_uuids=['GPU-a'], shard=0,
+              shards=1, configurations=[dict(name='treekv-10')]))
+        (table / 'c0' / 'group-0' / 'complete.json').write_text('{}')
+        for i in (0, 1):
+            write(table / 'c0' / 'treekv-10' / f'{i:06d}' / 'result.json', dict(
+                config='treekv-10', prompt_id=f'p{i}', subtask='t', accuracy=float(i == 0),
+                timings=dict(ttft_seconds=2.0), thinking_tokens=0, answer_tokens=1, control_tokens=0,
+                output_tokens=1, output_cap_reached=False, unfinished_thinking=False))
+        argv = sys.argv
+        sys.argv = ['collect', str(table), '--manifest', str(big / 'prep' / 'manifest.jsonl'), '--full-from',
+                    str(self.table), '--full-manifest', str(self.manifest), '--fill-single-chunk', '--final']
+        try:
+            collect.main()
+        finally:
+            sys.argv = argv
+        result = json.loads((table / 'tables.json').read_text())
+        # Measured: p0 right, p1 wrong. Filled: plus full's p2 and p3, both right.
+        self.assertEqual(result['reports']['treekv-10']['overall']['accuracy_percent'], 50.0)
+        self.assertEqual(result['filled']['treekv-10']['overall']['accuracy_percent'], 75.0)
+        self.assertEqual(result['filled']['treekv-10']['overall']['completed'], 4)
+        self.assertEqual(result['reports']['full']['overall']['completed'], 2)
+        self.assertEqual(result['paired']['all']['treekv-10']['prompts'], 2)
+        self.assertEqual(result['paired']['all']['treekv-10']['speedup_vs_full'], 5.0)
 
 
 if __name__ == '__main__':

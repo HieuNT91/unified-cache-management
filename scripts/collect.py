@@ -15,6 +15,10 @@ and every prompt measured. --full-from TABLE --full-manifest M takes `full` from
 of the same prompts) after checking that every prompt's token IDs agree. --longbench-v1 replaces each result's
 accuracy (the runner's placeholder) by the official LongBench v1 score of its prediction (scripts/longbench_v1_metrics,
 classes from classes.json next to the manifest). Writes TABLE_DIR/tables.{md,json}.
+--fill-single-chunk (with --full-from, the full table being prepared at a smaller chunk size) also scores the
+prompts this preparation left out as single-chunk (single_chunk.json next to the manifest) from full, since a cached
+method reuses nothing on them, and reports accuracy both filled and over measured prompts only; TTFT and the paired
+tables always cover measured prompts only.
 """
 import argparse
 import hashlib
@@ -87,11 +91,11 @@ def load(table, manifest, final, machines=None):
     return expected, configs, records, done, count
 
 
-def rescore_longbench_v1(records, manifest):
+def rescore_longbench_v1(records, manifests):
     """Score every prediction with the official LongBench v1 metric of its task (0-1, max over the references)."""
     import longbench_v1_metrics
-    classes = json.loads((manifest.parent / 'classes.json').read_text())
-    rows = {r['id']: r for r in manifest_entries(manifest)}
+    classes = json.loads((manifests[0].parent / 'classes.json').read_text())
+    rows = {r['id']: r for manifest in manifests for r in manifest_entries(manifest)}
     for results in records.values():
         for prompt_id, record in results.items():
             task = rows[prompt_id]['subtask']
@@ -122,18 +126,25 @@ def summarize(expected, configs, records, final):
     return reports, paired
 
 
-def markdown(table, reports, paired, configs, done, count, final):
+def macro(report):
+    """LongBench's average: the unweighted mean of the task scores (tasks without results are left out)."""
+    values = [t['accuracy_percent'] for t in report['subtasks'].values() if t['accuracy_percent'] is not None]
+    return statistics.mean(values) if values else None
+
+
+def markdown(table, reports, paired, configs, done, count, final, task_mean=False):
     subtasks = sorted(next(iter(reports.values()))['subtasks'])
     fmt = lambda v: '—' if v is None else f'{v:.1f}'
     lines = [f'# {table.name}', '', f"Status: {'final' if final else 'live'} | shards complete {done}/{count}", '',
              '## Accuracy (%) per subtask, all measured prompts', '',
-             '| Config | done | ' + ' | '.join(subtasks) + ' | Overall | Mean TTFT (s) |',
-             '|---|---:|' + '---:|' * (len(subtasks) + 2)]
+             '| Config | done | ' + ' | '.join(subtasks) + ' | Overall |' + (' Task mean |' if task_mean else '')
+             + ' Mean TTFT (s) |', '|---|---:|' + '---:|' * (len(subtasks) + 2 + task_mean)]
     for name in configs:
         r = reports[name]
         lines.append(f"| {name} | {r['overall']['completed']}/{r['overall']['expected']} | "
                      + ' | '.join(fmt(r['subtasks'][t]['accuracy_percent']) for t in subtasks)
                      + f" | {fmt(r['overall']['accuracy_percent'])} | "
+                     + (f'{fmt(macro(r))} | ' if task_mean else '')
                      + ('—' if r['overall']['mean_ttft_seconds'] is None else f"{r['overall']['mean_ttft_seconds']:.2f}")
                      + ' |')
     for machine, table in paired.items():
@@ -148,6 +159,20 @@ def markdown(table, reports, paired, configs, done, count, final):
     return '\n'.join(lines) + '\n'
 
 
+def filled_markdown(filled, measured, configs, count, task_mean):
+    fmt = lambda v: '—' if v is None else f'{v:.1f}'
+    lines = ['', f'## Accuracy (%) with the {count} single-chunk prompts scored from full', '',
+             '| Config | done | Overall (filled) | Overall (measured only) |'
+             + (' Task mean (filled) | Task mean (measured only) |' if task_mean else ''),
+             '|---|---:|---:|---:|' + ('---:|---:|' if task_mean else '')]
+    for name in configs:
+        f, m = filled[name], measured[name]
+        lines.append(f"| {name} | {f['overall']['completed']}/{f['overall']['expected']} | "
+                     f"{fmt(f['overall']['accuracy_percent'])} | {fmt(m['overall']['accuracy_percent'])} |"
+                     + (f' {fmt(macro(f))} | {fmt(macro(m))} |' if task_mean else ''))
+    return '\n'.join(lines) + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('table', type=Path)
@@ -155,31 +180,52 @@ def main():
     parser.add_argument('--final', action='store_true')
     parser.add_argument('--full-from', type=Path, help='take full from this table (same machine, same token IDs)')
     parser.add_argument('--full-manifest', type=Path, help='manifest of the --full-from table')
+    parser.add_argument('--fill-single-chunk', action='store_true',
+                        help="with --full-from: score this preparation's single-chunk prompts from full")
     parser.add_argument('--machines', type=Path, help='JSON object mapping GPU UUIDs to machine names')
     parser.add_argument('--longbench-v1', action='store_true', help='score with the official LongBench v1 metrics')
     args = parser.parse_args()
     machines = json.loads(args.machines.read_text()) if args.machines else None
     expected, configs, records, done, count = load(args.table, args.manifest, args.final, machines)
+    manifests, filled = [args.manifest], set()
+    if args.fill_single_chunk and not args.full_from:
+        raise ValueError('--fill-single-chunk needs --full-from')
     if args.full_from:
         # Full prefill does not depend on the chunk size: reuse the sibling table's full after checking that
         # every prompt has the same token IDs in both preparations.
         if 'full' in configs or not args.full_manifest:
             raise ValueError('--full-from needs --full-manifest and a table without its own full')
         mine, theirs = token_hashes(args.manifest), token_hashes(args.full_manifest)
-        if mine != theirs:
+        if args.fill_single_chunk:
+            single = {r['id'] for r in json.loads((args.manifest.parent / 'single_chunk.json').read_text())}
+            filled = single & set(theirs)
+            if set(mine) & filled or set(mine) | filled != set(theirs):
+                raise RuntimeError('--full-from prompts are not this table\'s prompts plus its single-chunk prompts')
+        elif set(mine) != set(theirs):
             raise RuntimeError('--full-from table was prepared from different prompts')
-        _, other, full, d, c = load(args.full_from, args.full_manifest, args.final, machines)
+        if any(mine[p] != theirs[p] for p in mine):
+            raise RuntimeError('--full-from table was prepared from different token IDs')
+        full_expected, other, full, d, c = load(args.full_from, args.full_manifest, args.final, machines)
         if 'full' not in other:
             raise RuntimeError('--full-from table has no full results')
+        manifests.append(args.full_manifest)
         configs, records = ['full'] + configs, dict(full=full['full'], **records)
         done, count = done + d, count + c
     if args.longbench_v1:
-        rescore_longbench_v1(records, args.manifest)
-    reports, paired = summarize(expected, configs, records, args.final)
-    text = markdown(args.table, reports, paired, configs, done, count, args.final)
+        rescore_longbench_v1(records, manifests)
+    measured = dict(records, full={p: r for p, r in records['full'].items() if p not in filled}) if filled else records
+    reports, paired = summarize(expected, configs, measured, args.final)
+    text = markdown(args.table, reports, paired, configs, done, count, args.final, args.longbench_v1)
+    result = dict(final=args.final, shards_complete=done, shards=count, reports=reports, paired=paired)
+    if filled:
+        # A single-chunk prompt reuses nothing (chunk 0 is the exact prefix), so every cached method equals full
+        # prefill on it: its accuracy is full's. TTFT stays over measured prompts only.
+        complete = {name: dict(records[name], **{p: dict(records['full'][p], config=name) for p in filled
+                                                  if p in records['full']}) for name in configs}
+        result['filled'], _ = summarize(full_expected, configs, complete, args.final)
+        text += filled_markdown(result['filled'], reports, configs, len(filled), args.longbench_v1)
     (args.table / 'tables.md').write_text(text)
-    atomic_json(args.table / 'tables.json', dict(final=args.final, shards_complete=done, shards=count,
-                                                  reports=reports, paired=paired))
+    atomic_json(args.table / 'tables.json', result)
     print(text)
 
 
