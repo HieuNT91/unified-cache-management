@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from runner.corpus.dataset import relative
 from runner.corpus.records import accepted, NATIVE_ANSWER_VALIDATION
 from runner.cache.setups import atomic_json, file_hash, fingerprint
-from runner.tree.collection import SCHEMA, actions, inventory, collection_actions
+from runner.tree.collection import RATIOS, RUN_PROFILE, SCHEMA, actions, inventory, collection_actions
 from runner.tree.prophetkv import PROTOCOL, budget
 from runner.runtime.capacity import validate
 from runner.inputs.prepared_policy import KEY
@@ -83,7 +83,7 @@ def adopt(args):
         raise ValueError('Expected RULER or LongBench v2')
     if type(args.samples_per_task) is not int or args.samples_per_task <= 0:
         raise ValueError('Samples per task must be positive')
-    percentages = args.percentages or ([5, 20, 60] if args.kv_chunk_size == 2048 else [5, 20, 40])
+    percentages = args.percentages or list(RATIOS)
     definitions = actions(percentages)
     number_gpus = getattr(args, 'number_gpus', None)
     if type(number_gpus) is not int or number_gpus < tp or number_gpus % tp:
@@ -94,13 +94,9 @@ def adopt(args):
     if not 0 < memory < 1:
         raise ValueError('GPU memory utilization must be between 0 and 1')
     selected_seeds = getattr(args, 'answer_seeds', None)
-    if ruler:
-        if selected_seeds is not None:
-            raise ValueError('Explicit answer seeds are supported only for LongBench v2')
-        selected_seeds = [0]
-    if not selected_seeds:
-        raise ValueError('LongBench requires a nonempty --answer-seeds list')
-    selected_seeds = list(selected_seeds)
+    if ruler and selected_seeds is not None:
+        raise ValueError('Explicit answer seeds are supported only for LongBench v2')
+    selected_seeds = [0] if selected_seeds is None else list(selected_seeds)
     answers = len(selected_seeds)
     settings = dict(schema=SCHEMA, dataset=args.dataset, tree_protocol=PROTOCOL,
         execution_profile='ruler-thinking' if ruler else 'longbench-v2',
@@ -122,7 +118,7 @@ def adopt(args):
         settings.update(local_validation=True, validation_prompt_ids=selected)
     from ucm.sparse.prophetkv.adatree import protocol_for as routing_protocol
     from runner.router.adatree import answer_generation
-    settings.update(run_profile='adatree-v1.1', adaptive_routing=routing_protocol(settings.get('kv_chunk_size')),
+    settings.update(run_profile=RUN_PROFILE, adaptive_routing=routing_protocol(settings.get('kv_chunk_size')),
                     answer_generation=answer_generation(), followup_nocache=True,
                     phase_order=['cached', 'baseline'])
     collection_actions(settings)
@@ -230,8 +226,8 @@ def adopt(args):
 def load(base):
     base = Path(base); settings = read(base/'settings.json'); plan = read(base/'plan.json')
     if (settings.get('schema') != SCHEMA or plan.get('schema') != SCHEMA
-            or settings.get('run_profile', settings.get('reproduction')) != 'adatree-v1.1'):
-        raise ValueError('Not an AdaTreeV1.1 run')
+            or settings.get('run_profile', settings.get('reproduction')) != RUN_PROFILE):
+        raise ValueError('Not an AdaTreev1.2 run')
     if (file_hash(base/'settings.json') != plan['settings_sha256']
             or file_hash(base/'rows.json') != plan['rows_sha256']
             or file_hash(Path(settings['prepared'])/'preparation.json') != plan['preparation_sha256']
@@ -337,10 +333,8 @@ def main():
                    help='LongBench output seeds, in execution order; independent of prepared inputs')
     p.add_argument('--kv-chunk-size', type=int, choices=(2048, 4096), default=4096,
                    help='Derive runtime chunk boundaries from unchanged prepared tokens; requires a new experiment')
-    p.add_argument('--percentages', type=int, nargs='+', help='Fixed leaf inventory, determined by chunk size')
+    p.add_argument('--percentages', type=int, nargs='+', help='Fixed repair percentages: 5, 20, 60')
     p.add_argument('--adatree-v1', action='store_true', help='Only the fixed native-probe router')
-    p.add_argument('--adatree-thinking-8192', action='store_true',
-                   help='8192 thinking / 10000 total; repetition patterns 32..128 repeated 4 times')
     p.add_argument('--followup-nocache', action='store_true', help='After all router engines exit, run no-cache with the same new policy')
     p.add_argument('--role', choices=(ROLE,), default=ROLE)
     p.add_argument('--phase', choices=('cached', 'baseline'))

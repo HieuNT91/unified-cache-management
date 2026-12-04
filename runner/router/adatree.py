@@ -1,6 +1,7 @@
 """Fixed AdaTreeV1 routing receipts and native answer validation."""
 
-SCHEMA = 'adatree-v1-native-tailspread-v1'
+from ucm.sparse.prophetkv.adatree import PROTOCOL as SCHEMA
+
 METHOD = 'adatree-v1'
 
 
@@ -145,10 +146,9 @@ def validate_record(protocol, result):
 
 def answer_generation():
     """Runtime generation override; original prepared generation policy stays intact."""
-    from runner.runtime.output_budget import PROTOCOL, THINKING_CAP, OUTPUT_CAP
-    from runner.runtime.thinking_loop import ADATREE_CONFIG
+    from runner.runtime.output_budget import PROTOCOL, THINKING_CAP, OUTPUT_CAP, SAMPLING
     return dict(protocol=PROTOCOL, thinking_cap=THINKING_CAP, output_reserve=OUTPUT_CAP,
-                loop_breaker=dict(ADATREE_CONFIG))
+                sampling=dict(SAMPLING))
 
 
 def generation_policy(prepared_policy, protocol):
@@ -160,8 +160,7 @@ def generation_policy(prepared_policy, protocol):
             or override != answer_generation()):
         raise ValueError('Invalid AdaTreeV1 generation override')
     validate_prepared(prepared_policy)
-    result = dict(prepared_policy, **{k: override[k] for k in ('protocol', 'thinking_cap', 'output_reserve')})
-    return validate_policy(result)
+    return validate_policy(dict(prepared_policy, **override))
 
 
 def generation_sample(prepared, protocol):

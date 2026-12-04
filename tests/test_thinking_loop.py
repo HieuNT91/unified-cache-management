@@ -1,109 +1,15 @@
-"""CPU tests for exact repetition -> Qwen3 thinking closure -> answer completion."""
-import copy
-import random
+"""CPU replay of repeating-token generation through scheduler and worker hooks."""
 import sys
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-from runner.runtime import output_budget
-from runner.runtime.output_budget import KEY, BudgetState, validate_outcome as validate_thinking_outcome
+from runner.runtime.output_budget import KEY
 from runner.runtime.thinking_budget import request_state, enforce_logits, stopping_hook
-from runner.runtime.thinking_loop import ADATREE_CONFIG as CONFIG, KEY as LOOP_KEY, ThinkingLoop, repetition_pattern_size
-from run_fixtures import runtime_policy as make_policy
-from runner.reporting.aggregate import OutputAnalyzer
-from test_ruler_thinking import Tokenizer, sample
-
-
-class DetectorTests(unittest.TestCase):
-    def test_boundaries_exact_adjacent_tail_and_shorter_periods(self):
-        for size in (32, 33, 127, 128):
-            block = list(range(100, 100 + size))
-            self.assertIsNone(repetition_pattern_size(block * 3 + block[:-1]))
-            self.assertEqual(repetition_pattern_size([999] + block * 4), size)
-            altered = block * 4
-            altered[size + 2] = 999
-            self.assertIsNone(repetition_pattern_size(altered))
-            self.assertIsNone(repetition_pattern_size(block * 4 + [999]))
-            self.assertIsNone(repetition_pattern_size(block + [999] + block * 3))
-        self.assertIsNone(repetition_pattern_size(list(range(100, 229)) * 3))
-        # vLLM tests periods, not the primitive/minimal period: a single token
-        # repeated 128 times also consists of four identical 32-token blocks.
-        self.assertIsNone(repetition_pattern_size([100] * 127))
-        self.assertEqual(repetition_pattern_size([100] * 128), 32)
-
-    def test_matches_independent_block_oracle(self):
-        rng = random.Random(42)
-        for _ in range(250):
-            tokens = [rng.randrange(5) for _ in range(rng.randrange(500))]
-            if rng.randrange(2):
-                block = [rng.randrange(5) for _ in range(rng.randrange(1, 140))]
-                tokens += block * rng.randrange(2, 5)
-            expected = next((n for n in range(32, 129) if len(tokens) >= 4*n
-                             and tokens[-n:] == tokens[-2*n:-n] == tokens[-3*n:-2*n] == tokens[-4*n:-3*n]), None)
-            self.assertEqual(repetition_pattern_size(tokens), expected)
-
-    def test_bounded_history_and_invalid_configuration(self):
-        loop = ThinkingLoop()
-        for i in range(2000):
-            loop.observe(100 + i, i + 1)
-        self.assertFalse(loop.broken)
-        self.assertEqual(len(loop.tail), 512)
-        for i, token in enumerate(list(range(100, 228)) * 4, 2001):
-            loop.observe(token, i)
-        self.assertTrue(loop.broken)
-        self.assertEqual(loop.pattern_size, 128)
-        self.assertEqual(loop.token_index, 2512)
+from test_ruler_thinking import sample
 
 
 class ThinkingLoopTests(unittest.TestCase):
-    def policies(self):
-        return [make_policy(Tokenizer(), ' Answer:'), make_policy(Tokenizer())]
-
-    def outcome(self, state, tokens):
-        values = OutputAnalyzer(Tokenizer()).analyze(tokens, [], True)
-        values.update(state.metrics(Tokenizer()), ttft_seconds=.1,
-                      first_answer_content_seconds=.2 if state.answer else None)
-        values['output_cap_reached'] = (values['answer_cap_reached'] if state.policy['protocol'] == output_budget.PROTOCOL
-                                       else values['thinking_cap_reached'] or values['answer_cap_reached'])
-        return values
-
-    def test_break_then_answer_and_validate_accounting(self):
-        for policy in self.policies():
-            for opening in (False, True):
-                p = dict(policy, opening_in_prompt=opening)
-                before = copy.deepcopy(p)
-                tokens = ([] if opening else [p['open_id']]) + list(range(100, 132)) * 4
-                state = BudgetState(p).consume(tokens)
-                self.assertEqual(state.phase, 'thinking')
-                self.assertEqual(state.forced_next(), p['close_id'])
-                self.assertEqual(state.loop.token_index, 128)
-                tokens += [p['close_id']] + p['transition_ids'] + p['prefix_ids']
-                state.consume(tokens)
-                self.assertEqual(state.phase, 'answer')
-                # A repeating answer must remain untouched and complete on EOS.
-                answer = [65] * 128
-                tokens += answer + [p['eos_ids'][0]]
-                state.consume(tokens)
-                self.assertEqual(state.phase, 'done')
-                self.assertEqual(state.answer_ids, answer)
-                self.assertEqual(state.closure, 'repetition')
-                values = self.outcome(state, tokens)
-                self.assertEqual(values['stop_reason'], 'thinking_broken')
-                self.assertFalse(values['unfinished_thinking'])
-                self.assertFalse(values['thinking_cap_reached'])
-                validate_thinking_outcome(values, p)
-                self.assertEqual(p, before)
-                for field, bad in [('thinking_broken', False), ('thinking_break_pattern_size', 129),
-                                   ('thinking_break_token_index', 25), ('forced_tokens', 0),
-                                   ('stop_reason', None), ('thinking_closure', 'natural')]:
-                    with self.subTest(field=field), self.assertRaises(ValueError):
-                        validate_thinking_outcome(dict(values, **{field: bad}), p)
-                del values[LOOP_KEY]
-                with self.assertRaises(ValueError):
-                    validate_thinking_outcome(values, p)
-
-
     def test_scheduler_worker_and_generation_continue_same_request(self):
         import torch
         from runner.runtime.generation import generate
@@ -146,55 +52,12 @@ class ThinkingLoopTests(unittest.TestCase):
             result, ttft, _ = generate(engine, s['token_ids'], 'answer', sample=s)
         self.assertEqual(engine.prompt['prompt_token_ids'], s['token_ids'])
         self.assertEqual(engine.params.extra_args[KEY], p)
-        self.assertEqual(engine.params.extra_args[LOOP_KEY], CONFIG)
+        self.assertNotIn('thinking_loop_breaker', engine.params.extra_args)
         self.assertEqual(result.outputs[0].finish_reason, 'stop')
-        self.assertEqual(result.outputs[0].stop_reason, 'thinking_broken')
+        self.assertIsNone(result.outputs[0].stop_reason)
         self.assertEqual(result.ruler_thinking_state.answer_ids, [65, 65])
         self.assertGreaterEqual(result.first_answer_content_seconds, ttft)
         for state in (request_state(engine.worker), request_state(engine.request), result.ruler_thinking_state):
-            self.assertEqual(state.closure, 'repetition')
+            self.assertEqual(state.closure, 'forced')
+            self.assertEqual(state.thinking, 2048)
             self.assertEqual(state.phase, 'done')
-
-    def test_request_config_is_immutable_and_state_does_not_leak(self):
-        p = self.policies()[0]
-        req = NS(sampling_params=NS(extra_args={KEY: p, LOOP_KEY: dict(CONFIG)}),
-                 output_token_ids=[65] * 128)
-        self.assertTrue(request_state(req).loop.broken)
-        req.sampling_params.extra_args[LOOP_KEY]['min_count'] = 3
-        with self.assertRaisesRegex(ValueError, 'changed'):
-            request_state(req)
-        fresh = NS(sampling_params=NS(extra_args={KEY: p, LOOP_KEY: CONFIG}), output_token_ids=[])
-        self.assertFalse(request_state(fresh).loop.broken)
-        with self.assertRaisesRegex(ValueError, 'forced token'):
-            BudgetState(p).consume([65] * 129)
-
-
-    def test_repetition_at_thinking_cap_records_both_causes(self):
-        for p in self.policies():
-            tokens = list(range(1000, 1000 + p['thinking_cap'] - 128)) + [65] * 128
-            tokens += [p['close_id']] + p['transition_ids'] + p['prefix_ids'] + [66, 3]
-            state = BudgetState(p).consume(tokens)
-            values = self.outcome(state, tokens)
-            self.assertTrue(values['thinking_cap_reached'])
-            self.assertTrue(values['thinking_broken'])
-            validate_thinking_outcome(values, p)
-
-    def test_report_keeps_successful_broken_answers(self):
-        from scripts.collection.collection_v3 import answer_metrics
-        from runner.reporting.aggregate import metrics
-        p = make_policy(Tokenizer())
-        tokens = [65] * 128 + [p['close_id']] + p['transition_ids'] + [66, 3]
-        state = BudgetState(p).consume(tokens)
-        record = self.outcome(state, tokens)
-        record.update(accuracy=1., finish_reason='stop', gpu_uuids=['a', 'b'],
-                      timings=dict(ttft_seconds=.1, first_answer_content_seconds=.2))
-        summary = metrics([answer_metrics(record)], 1)
-        self.assertEqual(summary['completed'], 1)
-        self.assertEqual(summary['thinking_broken'], 1)
-        self.assertEqual(summary['unfinished_thinking'], 0)
-        self.assertEqual(summary['thinking_cap_reached'], 0)
-        self.assertEqual(summary['accuracy_percent'], 100.)
-
-
-if __name__ == '__main__':
-    unittest.main()

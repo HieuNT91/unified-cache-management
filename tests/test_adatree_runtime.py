@@ -52,7 +52,7 @@ class RoutingEvidenceTests(unittest.TestCase):
         from ucm.sparse.prophetkv.tree_selection import select_tree
         from ucm.sparse.prophetkv.adatree import route_features
         sample = dict(boundaries=[0,64,192,448], question_positions=[300])
-        values = features or dict(G5_mean=.2, S60_p90=.73)
+        values = features or dict(spatial64_L17=.2, spatial64_L43=.38)
         action = route_features(**values)
         ratio = int(action.rsplit('-', 1)[1])/100
         count, forced = budget(sample['boundaries'], ratio)
@@ -78,8 +78,8 @@ class RoutingEvidenceTests(unittest.TestCase):
         return sample, workers
 
     def test_all_leaves_validate_native_tree_budget_without_routing_timing(self):
-        for g, s, expected in ((.9,.73,.05), (.22,.8,.2), (.23,.8,.4)):
-            sample, workers = self.fixture(features=dict(G5_mean=g, S60_p90=s))
+        for early, late, expected in ((.38, .38, .05), (.2, .5, .2), (.5, .2, .6)):
+            sample, workers = self.fixture(features=dict(spatial64_L17=early, spatial64_L43=late))
             result = validate_routing(workers, sample, 'answer', 2)
             self.assertEqual(result['ratio'], expected)
             self.assertEqual(set(result), {'schema', 'features', 'action', 'ratio', 'request_id',
@@ -89,7 +89,7 @@ class RoutingEvidenceTests(unittest.TestCase):
         sample, original = self.fixture()
         mutations = (
             lambda w: w[0]['diagnostics'][0].update(ratio=.4),
-            lambda w: w[1]['diagnostics'][0].update(features=dict(G5_mean=.21,S60_p90=.73)),
+            lambda w: w[1]['diagnostics'][0].update(features=dict(spatial64_L17=.21, spatial64_L43=.38)),
             lambda w: w[0]['diagnostics'][0].update(independent_probes=1),
             lambda w: w[0]['diagnostics'][0].update(feature_mask_only=False),
             lambda w: w[0]['diagnostics'][0].update(request_id='other'),

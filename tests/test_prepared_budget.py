@@ -19,15 +19,14 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             output_budget.BudgetState(sample[prepared_policy.KEY])
         effective = generation_sample(sample, dict(adaptive_routing=SCHEMA, answer_generation=answer_generation()))
-        self.assertEqual(output_budget.validate_sample_policy(effective)['thinking_cap'], 8192)
-        self.assertEqual(effective['max_output_tokens'], 10000)
+        self.assertEqual(output_budget.validate_sample_policy(effective)['thinking_cap'], 2048)
+        self.assertEqual(effective['max_output_tokens'], 3000)
         self.assertEqual(sample, before)
         self.assertIs(effective['token_ids'], sample['token_ids'])
         self.assertIs(effective['boundaries'], sample['boundaries'])
 
     def test_sampling_seed_submission_and_population_exclusion(self):
         from runner.runtime.generation import generate
-        from runner.runtime.thinking_loop import KEY as LOOP_KEY, ADATREE_CONFIG
         original = format_thinking_sample(Tokenizer(), raw_row(), 'qa_1')
         sample = generation_sample(original, dict(adaptive_routing=SCHEMA, answer_generation=answer_generation()))
         p = sample[prepared_policy.KEY]
@@ -43,16 +42,18 @@ class BudgetTests(unittest.TestCase):
             engine = Engine()
             with self.assertRaises(ValueError):
                 generate(engine, original['token_ids'], 'answer', sample=original)
+            generate(engine, sample['token_ids'], 'answer', sample=sample)
+            self.assertEqual(engine.params.seed, 0)
             generate(engine, sample['token_ids'], 'answer', sample=sample, seed=7)
-            self.assertEqual((engine.params.seed, engine.params.max_tokens), (7, 10000))
-            self.assertEqual(engine.params.extra_args[LOOP_KEY], ADATREE_CONFIG)
+            self.assertEqual((engine.params.seed, engine.params.max_tokens), (7, 3000))
+            self.assertNotIn('thinking_loop_breaker', engine.params.extra_args)
+            self.assertEqual(p['sampling'], dict(temperature=0., top_p=.95, top_k=20, min_p=0.))
             self.assertEqual(engine.params.extra_args[prepared_policy.KEY], p)
             for key, value in p['sampling'].items():
                 self.assertEqual(getattr(engine.params, key), value)
             generate(engine, sample['token_ids'][:64], 'populate', phase='populate')
             self.assertEqual((engine.params.max_tokens, engine.params.temperature, engine.params.top_k), (1, 0., 32))
             self.assertNotIn(prepared_policy.KEY, engine.params.extra_args)
-            self.assertNotIn(LOOP_KEY, engine.params.extra_args)
 
 
 if __name__ == '__main__': unittest.main()

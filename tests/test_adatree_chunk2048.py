@@ -77,7 +77,7 @@ class Chunk2048Tests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     route_features(*values, chunk_size=2048)
         with self.assertRaises(ValueError):
-            route_features(G5_mean=.2, S60_p90=.7, chunk_size=2048)
+            route_features(spatial64_L17=.2, spatial64_L43=.7, chunk_size=2048)
         raw = torch.zeros(64, 200)
         raw[:, :120] = 1
         with self.assertRaisesRegex(ValueError, 'Zero residual'):
@@ -133,7 +133,7 @@ class Chunk2048Tests(unittest.TestCase):
             verify.assert_called_once()
         for change in (lambda e: e.pop('chunk_size'), lambda e: e.update(chunk_size=4096),
                        lambda e: e.update(schema=protocol_for(4096)),
-                       lambda e: e.update(features=dict(G5_mean=.2, S60_p90=.7))):
+                       lambda e: e.update(features=dict(spatial64_L17=.2, spatial64_L43=.7))):
             bad = copy.deepcopy(workers)
             change(bad[0]['diagnostics'][0])
             with self.assertRaises(RuntimeError):
@@ -148,7 +148,7 @@ class Chunk2048Tests(unittest.TestCase):
         prepared = make_policy(Tokenizer())
         before = copy.deepcopy(prepared)
         effective = generation_policy(prepared, protocol)
-        self.assertEqual((effective['thinking_cap'], effective['output_reserve']), (8192, 10000))
+        self.assertEqual((effective['thinking_cap'], effective['output_reserve']), (2048, 3000))
         self.assertEqual(prepared, before)
         routing = dict(schema=protocol_for(2048), chunk_size=2048,
                        features=dict(D60_p90=.734, T5_1_mean=.737, D20_mean=.8),

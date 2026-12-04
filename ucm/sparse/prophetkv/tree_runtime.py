@@ -69,21 +69,13 @@ def probe_sinks(sparse, layer, hidden, residual, positions, ck, cv):
 
 
 def route_adatree(sparse, layers, eligible, bounds, group):
-    """Reduce the already-computed post-S4 probe, then choose one repair budget.
-
-    The hypothetical masks touch only feature tensors. All cache alignment,
-    S4 probing and the chosen source-tree repair retain their native behavior.
-    """
-    from vllm.distributed import tensor_model_parallel_all_reduce
+    """Choose the native repair budget using the existing post-S4 probe."""
     from .adatree import compute_features, decide, feature_names, protocol_for
     if len(layers) != len(sparse.model.layers) or tuple(sparse.scoring_layers) != tuple(range(len(layers))):
         raise RuntimeError('AdaTreeV1 requires native attention from every decoder layer')
-    # Each rank owns an equal number of query heads. FP64 averaging matches
-    # offline feature extraction without changing the native FP32 score vector.
-    raw = torch.stack(layers)[:, bounds[1]:].double()
-    raw = tensor_model_parallel_all_reduce(raw) / group.world_size
     chunk_size = getattr(sparse, 'adatree_chunk_size', 4096)
-    features = compute_features(raw, eligible, bounds, chunk_size)
+    raw = torch.stack(layers)[:, bounds[1]:]
+    features = compute_features(raw, eligible, bounds, chunk_size, tp_group=group)
     percent = decide(features, chunk_size)
     packet = torch.cat((features, percent.reshape(1).double()))
     authoritative = group.broadcast(packet.clone(), src=0) if group.world_size > 1 else packet

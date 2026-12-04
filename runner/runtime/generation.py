@@ -10,14 +10,13 @@ def generate(engine, tokens, request_id, *, sample=None, phase='read', seed=0, p
     started = time.perf_counter()
     from runner.inputs.layout import request_metadata, METADATA_KEY
     from runner.runtime.output_budget import KEY, SAMPLING, OUTPUT_CAP, BudgetState, validate_sample_policy
-    from runner.runtime.thinking_loop import KEY as LOOP_KEY, ADATREE_CONFIG
     if phase not in ('read', 'populate') or (phase == 'populate' and sample is not None):
         raise ValueError('Expected an answer sample or independent KV population')
     metadata = request_metadata(request_id, tokens, phase, sample)
     extra = {METADATA_KEY: metadata}
     policy = validate_sample_policy(sample) if phase == 'read' else None
     if policy is not None:
-        extra.update({KEY: policy, LOOP_KEY: dict(ADATREE_CONFIG)})
+        extra[KEY] = policy
     state = BudgetState(policy) if policy is not None else None
     answer_first = None
     sampling = SAMPLING if policy is not None else dict(

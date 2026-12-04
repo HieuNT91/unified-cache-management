@@ -30,7 +30,11 @@ class RunControllerTests(unittest.TestCase):
                     protocol,rows=collection.stage(args.root,'tree')
                     self.assertEqual(protocol['scheduled_actions'], ['adatree-v1','nocache'])
                     self.assertEqual(protocol['phase_order'], ['cached','baseline'])
-                    self.assertEqual(protocol['answer_generation']['thinking_cap'],8192)
+                    self.assertEqual(protocol['run_profile'], 'adatree-v1.2')
+                    self.assertEqual(protocol['percentages'], [5,20,60])
+                    self.assertEqual(protocol['answer_seeds'], [0])
+                    self.assertEqual(protocol['answer_generation']['thinking_cap'],2048)
+                    self.assertEqual(protocol['answer_generation']['output_reserve'],3000)
                     self.assertEqual(collection.load(args.root)[1]['answers'],4)
                     for row in rows:
                         sample=json.loads((args.prepared/row['prepared']).read_text())
@@ -44,7 +48,6 @@ class RunControllerTests(unittest.TestCase):
                     changed=dict(protocol,followup_nocache=False)
                     with self.assertRaises(ValueError):collection_actions(changed)
                     args.kv_chunk_size=2048 if chunk==4096 else 4096
-                    args.percentages=[5,20,60] if args.kv_chunk_size==2048 else [5,20,40]
                     with self.assertRaisesRegex(ValueError,'parameters differ'):collection.adopt(args)
 
     def test_tp1_adopts_configurable_cohorts_and_preparation_seed(self):
@@ -139,7 +142,7 @@ class RunControllerTests(unittest.TestCase):
                 PYTHON_BIN=fake,MODEL_PATH=temp/'Qwen3-32B',RULER_PATH=temp/'RULER',LONGBENCH_DATA=temp/'data.json',
                 RULER_PREPARED=temp/'ruler',LONGBENCH_PREPARED=temp/'longbench',CACHE_ROOT=temp/'cache',
                 RESULTS_DIR=temp/'results',GPU_UUIDS=','.join(GPUS)).items())+'\n')
-            for command,dataset,extra in [('prepare','ruler',[]),('configure','longbench-v2',[]),('start','ruler',[])]:
+            for command,dataset,extra in [('prepare','ruler',[]),('start','longbench-v2',[]),('start','ruler',[])]:
                 launcher = ['prepare_data.sh'] if command == 'prepare' else ['run.sh', command]
                 proc=subprocess.run(['bash',str(ROOT/launcher[0]),*launcher[1:],dataset,*extra],cwd='/tmp',
                     env=dict(PATH=os.environ['PATH'],UCM_ENV_FILE=str(env_file)),text=True,capture_output=True)
@@ -149,12 +152,24 @@ class RunControllerTests(unittest.TestCase):
                 else:
                     self.assertIn('--followup-nocache',argv)
                     self.assertEqual(argv[argv.index('--number-gpus')+1],'4')
-                    self.assertIn(str(temp/'results'),argv[argv.index('--root')+1])
                     self.assertEqual(argv[argv.index('--tp')+1],'2')
+                    self.assertEqual(argv[argv.index('--kv-chunk-size')+1], '4096')
+                    self.assertEqual(argv[argv.index('--seed')+1], '42')
+                    self.assertEqual(argv[argv.index('--percentages')+1:], ['5','20','60'])
+                    label = Path('adatree-v1.2') / dataset
+                    if dataset == 'ruler':
+                        label /= 'chunk4096'
+                        self.assertNotIn('--answer-seeds', argv)
+                        self.assertEqual(argv[argv.index('--samples-per-task')+1], '500')
+                    else:
+                        label /= 'chunk4096-seeds-0'
+                        self.assertEqual(argv[argv.index('--answer-seeds')+1:argv.index('--percentages')], ['0'])
+                    self.assertEqual(argv[argv.index('--root')+1], str(temp/'results'/label))
+                    self.assertEqual(argv[argv.index('--cache-root')+1], str(temp/'cache'/label))
             # Exercise edited user settings without touching the checkout launcher.
             for selected in ('0', '42 0 7'):
                 script = (ROOT / 'run.sh').read_text().replace(
-                    'LONGBENCH_ANSWER_SEEDS=(0 1)', f'LONGBENCH_ANSWER_SEEDS=({selected})')
+                    'LONGBENCH_ANSWER_SEEDS=(0)', f'LONGBENCH_ANSWER_SEEDS=({selected})')
                 script = '\n'.join(f'CODE_ROOT="{ROOT}"' if line.startswith('CODE_ROOT=') else line
                                    for line in script.splitlines())
                 targets = []
@@ -196,7 +211,7 @@ class RunControllerTests(unittest.TestCase):
                     env=dict(PATH=os.environ['PATH'],UCM_ENV_FILE=str(env_file)),text=True,capture_output=True)
                 self.assertEqual(proc.returncode,0,proc.stderr)
                 argv,cuda=json.loads(proc.stdout);self.assertEqual(cuda,'')
-                target=temp/'results/adatree-v1.1'
+                target=temp/'results/adatree-v1.2'
                 target=target/'ruler/chunk4096'
                 self.assertEqual(argv[-1],str(target))
                 if command.endswith('stop'):

@@ -1,22 +1,17 @@
 """Per-request logits and scheduler hooks for AdaTree/no-cache decoding."""
 from runner.runtime.output_budget import KEY, BudgetState
-from runner.runtime.thinking_loop import ADATREE_CONFIG
 
 
 def request_state(request):
     params = request.sampling_params
-    from runner.runtime.thinking_loop import KEY as LOOP_KEY
     extra = getattr(params, 'extra_args', None) or {}
     policy = extra.get(KEY)
-    loop_breaker = extra.get(LOOP_KEY)
     if policy is None:
         return None
     state = getattr(request, '_ruler_thinking_state', None)
     if state is None:
-        if loop_breaker != ADATREE_CONFIG:
-            raise ValueError('Expected AdaTree thinking loop breaker')
         state = request._ruler_thinking_state = BudgetState(policy)
-    elif state.policy != policy or state.loop.config != loop_breaker:
+    elif state.policy != policy:
         raise ValueError('Thinking policy changed during request')
     return state.consume(request.output_token_ids)
 
@@ -49,8 +44,6 @@ def stopping_hook(original, statuses):
             return original(request, max_model_len, pooler_output)
         if state.phase == 'done':
             request.status = statuses.FINISHED_STOPPED if state.answer_eos else statuses.FINISHED_LENGTH_CAPPED
-            if state.loop.broken:
-                request.stop_reason = 'thinking_broken'
             return True
         if request.num_tokens >= max_model_len or request.num_output_tokens >= request.max_tokens:
             raise ValueError('Thinking request exhausted reserved capacity before answer completion')

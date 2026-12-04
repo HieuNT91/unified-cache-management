@@ -176,7 +176,6 @@ class StatusTests(unittest.TestCase):
         from runner.reporting.aggregate import OutputAnalyzer
         from runner.router.adatree import generation_policy
         from runner.runtime.output_budget import KEY, BudgetState
-        from runner.runtime.thinking_loop import ADATREE_CONFIG
         from scripts.collection import run_controller as collection
         from run_fixtures import fixture
         from test_ruler_thinking import Tokenizer
@@ -205,14 +204,14 @@ class StatusTests(unittest.TestCase):
                                                        request_bookkeeping=0) for r in range(protocol['tp'])],
                                       accuracy=1., subtask=row['subtask'], scoring=row['scoring'],
                                       prediction='A', output_cap_reached=False, output_token_ids=tokens,
-                                      max_output_tokens=10000, prepared_generation_policy=row[KEY],
+                                      max_output_tokens=3000, prepared_generation_policy=row[KEY],
                                       timings=dict(ttft_seconds=2. if case == 'adatree-v1' else 4.,
                                                    first_answer_content_seconds=5.))
                         record.update(OutputAnalyzer(Tokenizer()).analyze(tokens, [], True))
                         record.update(BudgetState(policy).consume(tokens).metrics(Tokenizer()))
                         record[KEY] = policy
                         if case == 'adatree-v1':
-                            features = ({'G5_mean': .3, 'S60_p90': .7} if chunk == 4096 else
+                            features = ({'spatial64_L17': .3, 'spatial64_L43': .32} if chunk == 4096 else
                                         {'D60_p90': .7, 'T5_1_mean': .7, 'D20_mean': .6})
                             record.update(executed_action='tree-prophetkv-5', independent_probes=0,
                                           routing=dict(schema=protocol_for(chunk), features=features,
@@ -228,13 +227,13 @@ class StatusTests(unittest.TestCase):
                     self.assertNotIn('followup/', text)
                     body = root / 'records/nocache' / row['id'] / 'seed-0/result.json'
                     record = json.loads(body.read_text())
-                    record['thinking_loop_breaker'] = dict(ADATREE_CONFIG, min_count=3)
+                    record[KEY]['sampling']['temperature'] = .6
                     atomic_json(body, record)
                     receipt_path = body.with_name('validated.json')
                     receipt = json.loads(receipt_path.read_text())
                     receipt['files']['result.json'] = file_hash(body)
                     atomic_json(receipt_path, receipt)
-                    with self.assertRaisesRegex(ValueError, 'loop breaker differs'):
+                    with self.assertRaises(ValueError):
                         run.report(args.root)
 
     def test_legacy_run_marker_is_readable_without_rewriting_saved_metadata(self):

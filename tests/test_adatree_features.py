@@ -1,5 +1,7 @@
-"""Independent CPU references for native AdaTreeV1 feature masks and routing."""
+"""CPU parity with the frozen chunk4096 spatial support and repair thresholds."""
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -7,104 +9,75 @@ import torch
 from ucm.sparse.prophetkv.adatree import compute_features, decide, route_features
 
 
-def reference(raw, scores, boundaries):
-    p = raw.astype(np.float64)
-    p /= p.sum(1, keepdims=True)
-    order = np.argsort(-scores, kind='stable')
-    chunk = np.repeat(np.arange(len(boundaries) - 3), np.diff(boundaries[1:-1]))
-    values = []
-    for rate in (.05, .60):
-        tail = np.ones(len(scores))
-        tail[order[:int(np.floor(rate * len(scores)))]] = 0
-        q = np.array([np.bincount(chunk, weights=row * tail,
-                                 minlength=len(boundaries) - 3) for row in p])
-        squared = np.square(q).sum(1)
-        if rate == .05:
-            values.append(np.sqrt(squared).mean())
-        else:
-            values.append(np.quantile(q.sum(1)**2 / (q.shape[1] * squared), .90, method='linear'))
-    return values
+def reference(raw):
+    rows = raw[[16, 42]].astype(np.float32).astype(np.float64)
+    n = rows.shape[1]
+    starts = np.arange(0, n, 64)
+    masses = np.add.reduceat(rows, starts, axis=1)
+    widths = np.minimum(64, n - starts)
+    return rows.sum(1)**2 / (n * (masses**2 / widths).sum(1))
 
 
 class AdaTreeFeatureTests(unittest.TestCase):
-    def test_matches_independent_reference_with_unequal_chunks_and_ties(self):
+    def test_matches_capture_at_full_and_partial_windows(self):
         rng = np.random.default_rng(42)
-        for layers in (1, 8, 64):
-            for tied in (False, True):
-                b = [0, 64, 192, 256, 448, 459]
-                raw = rng.random((layers, b[-2] - b[1]), dtype=np.float32)
-                scores = (rng.integers(0, 4, raw.shape[1]).astype(np.float32)
-                          if tied else rng.random(raw.shape[1], dtype=np.float32))
-                actual = compute_features(torch.from_numpy(raw), torch.from_numpy(scores), b)
-                np.testing.assert_allclose(actual.numpy(), reference(raw, scores, b), atol=1e-12, rtol=0)
-                self.assertEqual(actual.dtype, torch.float64)
+        for n in (30, 64, 65, 250, 256):
+            raw = rng.random((64, n), dtype=np.float32)
+            scores = torch.ones(n)
+            actual = compute_features(torch.from_numpy(raw), scores, [0, 4096, 4096+n, 5000])
+            np.testing.assert_allclose(actual.numpy(), reference(raw), atol=1e-12, rtol=0)
+            self.assertEqual(actual.dtype, torch.float64)
 
-    def test_stable_native_mask_and_eligible_chunk_denominator(self):
-        # Tied scores mask earliest eligible tokens; the prefix and suffix are
-        # excluded from both normalized attention and the two-chunk denominator.
-        features = compute_features(torch.ones(64, 100), torch.ones(100), [0, 10, 60, 110, 111])
-        np.testing.assert_allclose(features.numpy(), [np.hypot(.45, .50), .50], atol=1e-12, rtol=0)
+    def test_reduces_only_routing_layers_then_rounds_like_capture(self):
+        rng = np.random.default_rng(64)
+        local, remote = rng.random((2, 64, 130), dtype=np.float32)
+        def reduce(raw):
+            self.assertEqual(raw.shape, (2, 130))
+            self.assertEqual(raw.dtype, torch.float64)
+            return raw + torch.from_numpy(remote[[16, 42]])
 
-    def test_layer_scale_invariance_and_inputs_not_mutated(self):
-        raw = torch.arange(1, 401, dtype=torch.float32).reshape(4, 100)
-        scores = torch.ones(100)
-        original = raw.clone(), scores.clone()
-        b = [0, 10, 60, 110, 111]
-        first = compute_features(raw, scores, b)
-        second = compute_features(raw * torch.tensor([1., 2., 4., 8.])[:, None], scores, b)
-        torch.testing.assert_close(first, second, atol=1e-14, rtol=0)
-        self.assertTrue(torch.equal(raw, original[0]))
-        self.assertTrue(torch.equal(scores, original[1]))
+        distributed = SimpleNamespace(tensor_model_parallel_all_reduce=reduce)
+        with patch.dict('sys.modules', {'vllm.distributed': distributed}):
+            features = compute_features(torch.from_numpy(local), torch.ones(130), [0, 4096, 4226, 4400],
+                                        tp_group=SimpleNamespace(world_size=2))
+        expected = reference((local.astype(np.float64) + remote) / 2)
+        np.testing.assert_allclose(features.numpy(), expected, atol=1e-12, rtol=0)
 
-    def test_uniform_tail_spans_all_chunks(self):
-        scores = torch.tensor([4., 3., 2., 1., 0.] * 4)
-        b = [0, 1, 6, 11, 16, 21, 22]
-        f = compute_features(torch.ones(3, 20), scores, b)
-        self.assertAlmostEqual(float(f[1]), 1.)
-        concentrated = torch.zeros(3, 20)
-        concentrated[:, -5:] = 1.
-        f = compute_features(concentrated, scores, b)
-        self.assertAlmostEqual(float(f[1]), .25)
+    def test_support_measures_fraction_of_tokens_and_ignores_native_ranking(self):
+        raw = torch.ones(64, 150)
+        raw[16, :128] = 0  # Only the 22-token final window has mass.
+        scores = torch.arange(150, dtype=torch.float32)
+        b = [0, 4096, 4246, 4352]
+        before = raw.clone()
+        for ranking in (scores, scores.flip(0)):
+            np.testing.assert_allclose(compute_features(raw, ranking, b), [22/150, 1.], atol=1e-12, rtol=0)
+        self.assertTrue(torch.equal(raw, before))
 
-    def test_exact_inclusive_thresholds_and_monotonicity(self):
-        g = [0., .22, np.nextafter(.22, 1.), 1.]
-        s = [0., .73, np.nextafter(.73, 1.), 1.]
-        matrix = []
-        for gv in g:
-            row = []
-            for sv in s:
-                percent = int(decide(torch.tensor([gv, sv], dtype=torch.float64)))
-                self.assertEqual(route_features(gv, sv), f'tree-prophetkv-{percent}')
-                row.append(percent)
-            matrix.append(row)
-        self.assertTrue((np.diff(matrix, axis=0) >= 0).all())
-        self.assertTrue((np.diff(matrix, axis=1) >= 0).all())
-        self.assertEqual(route_features(.9, .73), 'tree-prophetkv-5')
-        self.assertEqual(route_features(.22, .74), 'tree-prophetkv-20')
-        self.assertEqual(route_features(np.nextafter(.22, 1.), .74), 'tree-prophetkv-40')
+    def test_both_thresholds_inclusive_and_weight_the_early_layer(self):
+        cases = [
+            (.38, .38, 5), (.38, np.nextafter(.38, 1.), 20),
+            (.40, .40, 20), (np.nextafter(.40, 1.), np.nextafter(.40, 1.), 60),
+            (.50, .20, 60), (.20, .50, 20),
+        ]
+        for early, late, percent in cases:
+            with self.subTest(early=early, late=late):
+                self.assertEqual(route_features(early, late), f'tree-prophetkv-{percent}')
+                self.assertEqual(int(decide(torch.tensor([early, late], dtype=torch.float64))), percent)
 
-    def test_bad_attention_scores_and_boundaries_fail_closed(self):
-        raw, scores, b = torch.ones(2, 100), torch.ones(100), [0, 10, 60, 110, 111]
-        bad_raw = [raw[:0], raw[:, :99], -raw, raw * float('nan'), raw * float('inf'), raw * 0]
-        for value in bad_raw:
-            with self.subTest(raw_shape=value.shape), self.assertRaises(ValueError):
-                compute_features(value, scores, b)
-        for value in [scores[:99], scores * float('nan'), scores * float('inf')]:
-            with self.subTest(scores=value.shape), self.assertRaises(ValueError):
-                compute_features(raw, value, b)
-        for value in [[], [0, 10, 110], [0, 10, 10, 110, 111], [1, 10, 60, 110, 111],
-                      [0, 10., 60, 110, 111]]:
-            with self.subTest(boundaries=value), self.assertRaises(ValueError):
-                compute_features(raw, scores, value)
-
-    def test_zero_tail_is_undefined_and_invalid_features_rejected(self):
-        raw = torch.zeros(2, 100)
-        raw[:, :60] = 1.
-        with self.assertRaisesRegex(ValueError, 'Zero residual'):
-            compute_features(raw, torch.ones(100), [0, 10, 60, 110, 111])
-        for values in [[float('nan'), .5], [.5, float('inf')], [-.1, .5], [1.01, .5], [.5, 1.01]]:
-            with self.subTest(features=values), self.assertRaises(ValueError):
-                decide(torch.tensor(values, dtype=torch.float64))
+    def test_invalid_native_inputs_or_receipt_fail(self):
+        raw, scores, b = torch.ones(64, 100), torch.ones(100), [0, 4096, 4196, 4400]
+        for bad in (raw[:42], raw[:, :99], -raw, raw * float('nan'), raw * float('inf'), raw * 0):
+            with self.assertRaises(ValueError):
+                compute_features(bad, scores, b)
+        for bad in (scores[:99], scores * float('nan'), scores * float('inf')):
+            with self.assertRaises(ValueError):
+                compute_features(raw, bad, b)
+        for bounds in ([], [0, 10, 110], [0, 10, 10, 110, 111], [1, 10, 110, 111], [0, 10., 110, 111]):
+            with self.assertRaises(ValueError):
+                compute_features(raw, scores, bounds)
+        for values in ([float('nan'), .5], [.5, float('inf')], [-.1, .5], [1.01, .5], [.5, 1.01]):
+            with self.assertRaises(ValueError):
+                decide(torch.tensor(values))
             with self.assertRaises(ValueError):
                 route_features(*values)
 

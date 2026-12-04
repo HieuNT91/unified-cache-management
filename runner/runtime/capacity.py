@@ -1,6 +1,7 @@
 """Original prepared-input validation and hardware-independent runtime budgets."""
 from runner.inputs.config import engine_config,validate_sample
 INPUT_LIMITS = {'ruler-thinking': 65536, 'longbench-v2': 114688}
+MODEL_WINDOWS = {'ruler-thinking': 82304, 'longbench-v2': 131072}
 
 
 def validate(sample,dataset):
@@ -16,7 +17,7 @@ def allocation(dataset):
     """Runtime capacity; prepared samples keep their original generation metadata."""
     from runner.runtime.output_budget import OUTPUT_CAP
     p = dict(input_tokens=INPUT_LIMITS[dataset], output_tokens=OUTPUT_CAP, thinking=True)
-    p['kv_tokens'] = p['input_tokens'] + p['output_tokens']
+    p['kv_tokens'] = MODEL_WINDOWS[dataset]
     p['kv_blocks'] = (p['kv_tokens'] + 63) // 64
     return p
 

@@ -36,7 +36,13 @@ class IntegratedProbeTests(unittest.TestCase):
             scored.append(q[:, 0, 0].tolist())
             for start in (128, 256):
                 torch.testing.assert_close(k[start:start+4, 0, 0], torch.arange(start, start+4).float())
-            return torch.ones(len(k))
+            weights = torch.ones(len(k))
+            layer = len(scored) - 1
+            if layer == 16:
+                weights[192:] = 0  # One of four eligible 64-token windows.
+            if layer == 42:
+                weights[256:] = 0  # Two eligible windows.
+            return weights
 
         def kernel(q, k, v, out, qs, qn, ks, kn, positions, maxq, **kwargs):
             sinks.append(positions.tolist())
@@ -74,19 +80,19 @@ class IntegratedProbeTests(unittest.TestCase):
                 synchronize.assert_called_once_with()
         self.assertEqual(scored, [list(map(float, range(400, 640)))] * 64)
         self.assertEqual(sinks, [list(range(128, 132)) + list(range(256, 260))] * 64)
-        self.assertEqual(reductions, [(384,), (64, 256)])
+        self.assertEqual(reductions, [(384,), (2, 256)])
         self.assertEqual(len(aligned), 64)
-        self.assertEqual(sparse.ratio, .05)
-        self.assertEqual(len(selected), 12)
+        self.assertEqual(sparse.ratio, .20)
+        self.assertEqual(len(selected), 51)
         self.assertTrue(set(range(128, 132)) | set(range(256, 260)) <= set(selected.tolist()))
         route, selection = sparse.selection_diagnostics
         self.assertEqual(route['kind'], 'adatree_v1')
-        self.assertEqual(route['action'], 'tree-prophetkv-5')
-        self.assertAlmostEqual(route['features']['S60_p90'], .5)
+        self.assertEqual(route['action'], 'tree-prophetkv-20')
+        self.assertEqual(route['features'], {'spatial64_L17': .25, 'spatial64_L43': .5})
         self.assertTrue(route['feature_mask_only'])
         self.assertEqual(route['independent_probes'], 0)
         self.assertEqual(selection['kind'], 'prophetkv_selection')
-        self.assertEqual(selection['ratio'], .05)
+        self.assertEqual(selection['ratio'], .20)
         self.assertFalse(any('seconds' in key or 'warning' in key or 'overhead' in key for key in route))
         self.assertNotIn('native_probe_seconds', selection)
         self.assertGreaterEqual(selection['probe_seconds'], 0)

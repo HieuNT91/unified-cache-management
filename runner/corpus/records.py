@@ -98,8 +98,6 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
         if protocol.get('answer_generation') and (case == 'adatree-v1' or case == 'nocache' and protocol.get('followup_nocache')):
             from runner.router.adatree import generation_policy
             expected_policy = generation_policy(row[KEY], protocol)
-            if result.get('thinking_loop_breaker') != protocol['answer_generation']['loop_breaker']:
-                raise ValueError('Thinking loop breaker differs from configured policy')
             if result.get('prepared_generation_policy') != row[KEY]:
                 raise ValueError('Prepared generation provenance changed')
         if result.get(KEY)!=expected_policy or result.get('evaluation_protocol')!=expected_protocol:

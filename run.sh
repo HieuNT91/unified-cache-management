@@ -7,11 +7,11 @@ TP=2                               # Supported: 1, 2 or 4
 NUMBER_GPUS=4
 CHUNK_SIZE=4096                     # 4096 or 2048
 GPU_MEMORY_UTILIZATION=0.95         # Increase only if measured KV capacity needs it
-RUN_NAME="adatree-v1.1"
+RUN_NAME="adatree-v1.2"
 RULER_SAMPLES_PER_TASK=500
 PREPARATION_SEED=42
-LONGBENCH_ANSWER_SEEDS=(0 1)
-# Frozen output policy: thinking <=8192, total <=10000; loop32..128 repeated4.
+LONGBENCH_ANSWER_SEEDS=(0)
+# Greedy generation: at most 2048 thinking tokens and 3000 total output tokens.
 
 CODE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$CODE_ROOT/scripts/launcher/server_env.sh"
@@ -48,14 +48,12 @@ if [[ "$command" == stop ]]; then
   exec "${python_command[@]}" "$CODE_ROOT/scripts/collection/run_controller.py" stop --root "$result"
 fi
 case "$command" in configure|start|resume|stop) ;; *) echo 'Unknown run command.' >&2; exit 2 ;; esac
-percentages=(5 20 40)
-[[ "$CHUNK_SIZE" != 2048 ]] || percentages=(5 20 60)
 exec "${python_command[@]}" "$CODE_ROOT/scripts/collection/run_controller.py" "$command" \
-  --adatree-v1 --adatree-thinking-8192 --followup-nocache \
+  --adatree-v1 --followup-nocache \
   --dataset "$dataset" --root "$result" --model "${MODEL_PATH:?Set MODEL_PATH in config/.env}" \
   --prepared "${prepared:?Set RULER_PREPARED or LONGBENCH_PREPARED in config/.env}" \
   --cache-root "${CACHE_ROOT:?Set CACHE_ROOT in config/.env}/$run_label" \
   --devices "${GPU_UUIDS:?Set explicit GPU_UUIDS in config/.env}" --tp "$TP" --number-gpus "$NUMBER_GPUS" \
   --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" --kv-chunk-size "$CHUNK_SIZE" \
   --samples-per-task "$RULER_SAMPLES_PER_TASK" --seed "$PREPARATION_SEED" \
-  "${seeds[@]}" --percentages "${percentages[@]}"
+  "${seeds[@]}" --percentages 5 20 60

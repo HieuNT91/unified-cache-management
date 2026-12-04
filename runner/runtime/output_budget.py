@@ -1,11 +1,11 @@
-"""Only generation policy: 8192 thinking / 10000 total output tokens."""
+"""Only generation policy: greedy decoding with 2048 thinking / 3000 total output tokens."""
 import math
 from runner.inputs.prepared_policy import KEY, RULER_PROTOCOL, LONGBENCH_PROTOCOL
 
-PROTOCOL = 'qwen3-thinking-8192-total10000-v1'
-THINKING_CAP = 8192
-OUTPUT_CAP = 10000
-SAMPLING = dict(temperature=.6, top_p=.95, top_k=20, min_p=0.)
+PROTOCOL = 'qwen3-thinking-2048-total3000-greedy-v1'
+THINKING_CAP = 2048
+OUTPUT_CAP = 3000
+SAMPLING = dict(temperature=0., top_p=.95, top_k=20, min_p=0.)
 
 
 def validate_policy(p):
@@ -50,8 +50,6 @@ class BudgetState:
         from copy import deepcopy
         self.policy = deepcopy(validate_policy(policy))
         self.thinking_cap, self.output_cap = THINKING_CAP, OUTPUT_CAP
-        from runner.runtime.thinking_loop import ThinkingLoop
-        self.loop = ThinkingLoop()
         self.seen = self.thinking = self.answer = self.forced = self.opening_tokens = 0
         self.phase = 'thinking'
         self.closure = self.first_answer_index = None
@@ -60,7 +58,7 @@ class BudgetState:
         self.answer_eos = False
 
     def forced_next(self):
-        if self.phase == 'thinking' and (self.thinking == self.thinking_cap or self.loop.broken):
+        if self.phase == 'thinking' and self.thinking == self.thinking_cap:
             return self.policy['close_id']
         return self.queue[0] if self.queue else None
 
@@ -79,7 +77,7 @@ class BudgetState:
                 self.forced += 1
             if self.phase == 'thinking':
                 if token == p['close_id']:
-                    self.closure = 'repetition' if self.loop.broken else 'forced' if forced is not None else 'natural'
+                    self.closure = 'forced' if forced is not None else 'natural'
                     self.queue = list(p['transition_ids'] + p['prefix_ids'])
                     self.phase = 'transition' if self.queue else 'answer'
                 elif token == p['open_id'] and i == 0 and not p['opening_in_prompt']:
@@ -88,7 +86,6 @@ class BudgetState:
                     raise ValueError('Premature EOS or control token in thinking')
                 else:
                     self.thinking += 1
-                    self.loop.observe(token, self.thinking)
             elif self.phase == 'transition':
                 self.queue.pop(0)
                 if not self.queue:
@@ -113,15 +110,16 @@ class BudgetState:
                     generated_thinking_open_tokens=self.opening_tokens,
                     thinking_cap_reached=self.thinking == self.thinking_cap,
                     answer_cap_reached=self.seen == self.output_cap and not self.answer_eos,
-                    thinking_closure=self.closure, **self.loop.metrics(),
+                    thinking_closure=self.closure,
                     scored_text=tokenizer.decode(self.answer_ids, skip_special_tokens=False))
 
 
 def validate_outcome(value, policy):
     validate_policy(policy)
+    if (value.get('thinking_loop_breaker') is not None or value.get('thinking_broken')
+            or value.get('stop_reason') == 'thinking_broken'):
+        raise ValueError('Greedy generation prohibits a thinking loop breaker')
     thinking_cap, output_cap = THINKING_CAP, OUTPUT_CAP
-    from runner.runtime.thinking_loop import validate_metrics
-    validate_metrics(value)
     for key in ('generated_answer_tokens', 'generated_thinking_open_tokens', 'forced_tokens',
                 'thinking_tokens', 'answer_tokens', 'control_tokens', 'output_tokens'):
         if type(value.get(key)) is not int or value[key] < 0:
@@ -130,8 +128,8 @@ def validate_outcome(value, policy):
     transition = len(policy['transition_ids']) + len(policy['prefix_ids'])
     latency = value.get('first_answer_content_seconds')
     capped = value.get('answer_cap_reached')
-    if (closure not in ('natural', 'forced', 'repetition') or value['thinking_tokens'] > thinking_cap
-            or value['forced_tokens'] != transition + (closure in ('forced', 'repetition'))
+    if (closure not in ('natural', 'forced') or value['thinking_tokens'] > thinking_cap
+            or value['forced_tokens'] != transition + (closure == 'forced')
             or value['answer_tokens'] != n + transition
             or value['thinking_tokens'] + value['answer_tokens'] + value['control_tokens'] != value['output_tokens']
             or value['output_tokens'] > output_cap or opening not in (0, 1)
@@ -140,7 +138,7 @@ def validate_outcome(value, policy):
             or value['control_tokens'] != 1 + opening + (not capped)
             or type(value.get('thinking_cap_reached')) is not bool
             or value['thinking_cap_reached'] != (value['thinking_tokens'] == thinking_cap)
-            or (closure != 'repetition' and (closure == 'forced') != (value['thinking_tokens'] == thinking_cap))
+            or (closure == 'forced') != (value['thinking_tokens'] == thinking_cap)
             or value.get('output_cap_reached') != capped
             or (n == 0 and latency is not None)
             or (n > 0 and (type(latency) not in (int, float) or not math.isfinite(latency) or latency < value['ttft_seconds']))):

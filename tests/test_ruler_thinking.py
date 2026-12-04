@@ -10,7 +10,6 @@ import weakref
 
 from runner.runtime.output_budget import KEY, THINKING_CAP, BudgetState
 from runner.runtime.thinking_budget import request_state
-from runner.runtime.thinking_loop import KEY as LOOP_KEY, ADATREE_CONFIG
 from runner.inputs.prepared_policy import RULER_PROTOCOL as PROTOCOL, WINDOW
 from run_fixtures import runtime_policy as make_policy
 from runner.router.adatree import generation_sample, answer_generation, SCHEMA
@@ -59,7 +58,7 @@ class ThinkingTests(unittest.TestCase):
         for tokens in ([3], [1,1], closed(p,answer=[1]), closed(p,answer=[2])):
             with self.assertRaises(ValueError):BudgetState(p).consume(tokens)
         with self.assertRaises(ValueError):BudgetState(p).consume([2,65])
-        req=NS(sampling_params=NS(extra_args={KEY:p, LOOP_KEY:ADATREE_CONFIG}),output_token_ids=[])
+        req=NS(sampling_params=NS(extra_args={KEY:p}),output_token_ids=[])
         state=request_state(req); ref=weakref.ref(state)
         self.assertIs(request_state(req),state)
         del state,req;gc.collect();self.assertIsNone(ref())

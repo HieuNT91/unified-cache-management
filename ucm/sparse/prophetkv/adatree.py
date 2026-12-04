@@ -1,16 +1,11 @@
-"""Fixed chunk-specific AdaTree descriptors from the native post-S4 TreeKV probe.
-
-Token masks are hypothetical feature masks. They never repair KV, invoke
-attention, or change the native score vector. Chunk4096 preserves AdaTreeV1;
-chunk2048 uses residual spread and relative tail retention.
-"""
+"""Fixed chunk-specific AdaTree routing from the native post-S4 probe."""
 import math
 from numbers import Integral
 
 
-FEATURE_NAMES = ('G5_mean', 'S60_p90')
+FEATURE_NAMES = ('spatial64_L17', 'spatial64_L43')
 FEATURE_NAMES_2048 = ('D60_p90', 'T5_1_mean', 'D20_mean')
-PROTOCOL = 'adatree-v1-native-tailspread-v1'
+PROTOCOL = 'adatree-v1.2-native-spatial64-v1'
 PROTOCOL_2048 = 'adatree-v1.1-native-chunk2048-v1'
 
 
@@ -34,32 +29,23 @@ def route_features(*values, chunk_size=4096, **features):
         features = dict(zip(names, values))
     if set(features) != set(names):
         raise ValueError('Invalid AdaTree feature names')
+    values = tuple(features[name] for name in names)
+    if any(not math.isfinite(v) or not 0 <= v <= 1 + 1e-12 for v in values):
+        raise ValueError('Invalid AdaTree features')
     if chunk_size == 2048:
-        d60, retention, d20 = (features[name] for name in names)
-        if any(not math.isfinite(value) or not 0 <= value <= 1 + 1e-12
-               for value in (d60, retention, d20)):
-            raise ValueError('Invalid AdaTree2048 features')
+        d60, retention, d20 = values
         percent = (5 if retention <= .737 else 20) if d60 <= .734 else (20 if d20 <= .693 else 60)
-        return f'tree-prophetkv-{percent}'
-    G5_mean, S60_p90 = (features[name] for name in names)
-    if (not math.isfinite(G5_mean) or not math.isfinite(S60_p90)
-            or not 0 <= G5_mean <= 1 or not 0 <= S60_p90 <= 1 + 1e-12):
-        raise ValueError('Invalid AdaTreeV1 features')
-    if S60_p90 <= .73:
-        return 'tree-prophetkv-5'
-    if G5_mean <= .22:
-        return 'tree-prophetkv-20'
-    return 'tree-prophetkv-40'
+    else:
+        early, late = values
+        percent = 5 if max(early, late) <= .38 else 20 if (3 * early + late) / 4 <= .40 else 60
+    return f'tree-prophetkv-{percent}'
 
 
-def compute_features(raw, scores, boundaries, chunk_size=4096):
-    """Return the chunk-specific device FP64 feature vector from eligible attention.
+def compute_features(raw, scores, boundaries, chunk_size=4096, *, tp_group=None):
+    """Reduce native layer-by-eligible-token attention to the routing features.
 
-    ``raw`` is the global TP mean of native per-layer attention, shaped [L, N].
-    ``scores`` is the unchanged native FP32 global score vector, shaped [N].
-    Boundaries cover the complete prompt: prefix, eligible chunks, fresh suffix.
-    Ranking is stable once globally; only reductions are performed per layer.
-    No attention or score vector is copied to the host.
+    With a TP group, raw contains the local head means; otherwise it contains
+    the global head means. The native FP32 token ranking is unchanged.
     """
     import torch
 
@@ -74,34 +60,31 @@ def compute_features(raw, scores, boundaries, chunk_size=4096):
             or scores.shape != (n,) or raw.device != scores.device
             or not raw.is_floating_point() or not scores.is_floating_point()):
         raise ValueError('Expected native layer-by-eligible-token attention and scores')
+    if chunk_size == 4096:
+        if raw.shape[0] <= 42:
+            raise ValueError('The chunk4096 router requires decoder layers 17 and 43')
+        raw = raw[[16, 42]]
     a = raw.double()
+    if tp_group is not None:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+        a = tensor_model_parallel_all_reduce(a) / tp_group.world_size
+    if chunk_size == 4096:
+        # Native captures stored the globally averaged attention in FP32.
+        a = a.float().double()
     total = a.sum(-1, keepdim=True)
     valid = (torch.isfinite(a).all() & (a >= 0).all()
              & torch.isfinite(scores).all() & torch.isfinite(total).all() & (total > 0).all())
     if not bool(valid):
         raise ValueError('Invalid native eligible attention or scores')
-    p = a / total
+    if chunk_size == 4096:
+        masses = torch.nn.functional.pad(a, (0, -n % 64)).reshape(2, -1, 64).sum(-1)
+        widths = torch.full_like(masses[0], 64)
+        widths[-1] = (n - 1) % 64 + 1
+        return total.flatten().square() / (n * (masses.square() / widths).sum(-1))
+
     order = torch.argsort(scores, descending=True, stable=True)
-    # Cumulative sums followed by boundary differences avoid atomics and a
-    # separate sort for each layer. The masks have no effect on source tensors.
     ends = torch.tensor([x - b[1] - 1 for x in b[2:-1]], device=raw.device)
-    if chunk_size == 2048:
-        return _features_2048(p, order, ends)
-    tail = torch.ones(n, dtype=torch.bool, device=raw.device)
-    chunk_masses = []
-    for rate in (.05, .60):
-        tail[order[:math.floor(rate * n)]] = False
-        cumulative = (p * tail).cumsum(-1).index_select(-1, ends)
-        q = torch.cat((cumulative[:, :1], cumulative[:, 1:] - cumulative[:, :-1]), dim=-1)
-        chunk_masses.append(q)
-    q5, q60 = chunk_masses
-    squared60 = q60.square().sum(-1)
-    if not bool((squared60 > 0).all()):
-        raise ValueError('Zero residual attention: S60 spread is undefined')
-    g5 = q5.square().sum(-1).sqrt().mean()
-    spread60 = q60.sum(-1).square() / (q60.shape[-1] * squared60)
-    s60 = torch.quantile(spread60, .90, interpolation='linear')
-    return torch.stack((g5, s60))
+    return _features_2048(a / total, order, ends)
 
 
 def _features_2048(p, order, ends):
@@ -139,17 +122,13 @@ def decide(features, chunk_size=4096):
     if (not isinstance(features, torch.Tensor) or features.shape != (len(names),)
             or not features.is_floating_point()):
         raise ValueError('Expected AdaTree feature vector ' + str(names))
+    if not bool(torch.isfinite(features).all() & (features >= 0).all()
+                & (features <= 1 + 1e-12).all()):
+        raise ValueError('Invalid AdaTree features')
     if chunk_size == 2048:
-        if not bool(torch.isfinite(features).all() & (features >= 0).all()
-                    & (features <= 1 + 1e-12).all()):
-            raise ValueError('Invalid AdaTree2048 features')
         d60, retention, d20 = features.double().unbind()
         return torch.where(d60 <= .734, torch.where(retention <= .737, 5, 20),
                            torch.where(d20 <= .693, 20, 60))
-    if not bool(torch.isfinite(features).all() & (features >= 0).all()
-                & (features[0] <= 1) & (features[1] <= 1 + 1e-12)):
-        raise ValueError('Invalid AdaTreeV1 features')
-    # FP64 comparison retains the exact supplied thresholds even if a caller
-    # provides an FP32 feature vector; the normal extractor always returns FP64.
-    g5, s60 = features.double().unbind()
-    return torch.where(s60 <= .73, 5, torch.where(g5 <= .22, 20, 40))
+    early, late = features.double().unbind()
+    return torch.where(torch.maximum(early, late) <= .38, 5,
+                       torch.where((3 * early + late) / 4 <= .40, 20, 60))

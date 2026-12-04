@@ -53,8 +53,8 @@ def fixture(base, dataset, chunk, *, samples=500, seed=42):
               dataset=dataset, adatree_v1=True, baseline_source=None,
               local_validation=True, validation_prompt_ids=['input-0','input-1'],
               tp=4, number_gpus=4, devices=','.join(GPUS), gpu_memory_utilization=.95,
-              samples_per_task=samples, seed=seed, answer_seeds=None if ruler else [0],
-              kv_chunk_size=chunk, percentages=[5,20,40] if chunk==4096 else [5,20,60])
+              samples_per_task=samples, seed=seed, answer_seeds=None,
+              kv_chunk_size=chunk, percentages=[5,20,60])
 
 
 def runtime_policy(tokenizer, prefix='', opening_in_prompt=False):

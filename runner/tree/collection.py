@@ -2,7 +2,8 @@
 from runner.tree.prophetkv import METHOD, PROTOCOL
 
 SCHEMA = 'tree-prophetkv-thinking-collection-v1'
-RATIOS = (5, 20, 40, 60)
+RUN_PROFILE = 'adatree-v1.2'
+RATIOS = (5, 20, 60)
 
 
 def chunk_size(protocol):
@@ -52,16 +53,16 @@ def collection_actions(protocol):
     from scripts.collection.collection_v3 import seeds
     size = chunk_size(protocol)
     selected_seeds = seeds(protocol)
-    if (protocol.get('run_profile', protocol.get('reproduction')) != 'adatree-v1.1'
+    if (protocol.get('run_profile', protocol.get('reproduction')) != RUN_PROFILE
             or size not in (2048, 4096)
             or protocol.get('adaptive_routing') != protocol_for(size)
-            or protocol.get('percentages') != ([5, 20, 40] if size == 4096 else [5, 20, 60])
+            or protocol.get('percentages') != list(RATIOS)
             or protocol.get('dataset') not in ('ruler', 'longbench-v2')
             or (protocol['dataset'] == 'ruler' and selected_seeds != [0])
             or protocol.get('answer_generation') != answer_generation()
             or protocol.get('followup_nocache') is not True
             or protocol.get('baseline_source') is not None):
-        raise ValueError('AdaTreeV1.1 requires its fixed chunk router and matching new no-cache answers')
+        raise ValueError('AdaTreev1.2 requires its fixed chunk router and matching new no-cache answers')
     return [dict(id=METHOD, method=METHOD, ratio=None),
             dict(id='nocache', method='baseline', ratio=None)]
 
@@ -70,8 +71,7 @@ def configure_engine(config, cache, protocol):
     """Opt in only this collection's cached engines, including F3 warmup."""
     inventory(protocol)
     extra = config['kv_transfer_config']['kv_connector_extra_config']
-    if protocol.get('run_profile', protocol.get('reproduction')) == 'adatree-v1.1':
-        extra['adatree_chunk_size'] = protocol['kv_chunk_size']
+    extra['adatree_chunk_size'] = protocol['kv_chunk_size']
     extra['tree_f3'] = dict(protocol=PROTOCOL, cache_dir=str(cache), namespace=str(cache), readonly=False)
     for sparse in extra['ucm_sparse_config'].values():
         sparse.update(method=METHOD, ratio=min(protocol['percentages'])/100)

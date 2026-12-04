@@ -1,4 +1,4 @@
-"""8192 thinking -> answer, 10000 total, and sequential connector-free baseline."""
+"""2048 thinking -> answer, 3000 total, and sequential connector-free baseline."""
 import copy
 import json
 import sys
@@ -9,10 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from runner.router.adatree import SCHEMA, answer_generation, generation_policy, generation_sample
-from runner.runtime import output_budget
+from runner.runtime import generation, output_budget
 from runner.inputs.prepared_policy import make_policy
 from runner.runtime.output_budget import KEY, BudgetState, validate_outcome as validate_thinking_outcome
-from runner.runtime.thinking_loop import ADATREE_CONFIG, ThinkingLoop
 from runner.reporting.aggregate import OutputAnalyzer
 from runner.cache.setups import atomic_json, file_hash
 from runner.corpus.runtime import Engine
@@ -36,47 +35,45 @@ class AdaTreeGenerationTests(unittest.TestCase):
         validate_thinking_outcome(result,state.policy)
         return result
 
-    def test_cap_closes_thinking_then_answer_stops_at_total_10000(self):
+    def test_cap_closes_thinking_then_answer_stops_at_total_3000(self):
         p=self.policy()
         for opening in (False,True):
             with self.subTest(opening=opening):
                 policy=dict(p,opening_in_prompt=opening)
-                tokens=([] if opening else [policy['open_id']])+list(range(100,8292))
+                tokens=([] if opening else [policy['open_id']])+list(range(100,2148))
                 state=BudgetState(policy).consume(tokens)
-                self.assertEqual(state.thinking,8192)
+                self.assertEqual(state.thinking,2048)
                 self.assertEqual(state.phase,'thinking')
                 self.assertEqual(state.forced_next(),policy['close_id'])
                 tokens += [policy['close_id']]+policy['transition_ids']
                 state.consume(tokens)
                 self.assertEqual(state.phase,'answer')
-                tokens += [65]*(10000-len(tokens))
+                tokens += [65]*(3000-len(tokens))
                 state.consume(tokens)
                 self.assertEqual(state.phase,'done')
-                self.assertFalse(state.loop.broken)
                 outcome=self.validate(state,tokens)
                 self.assertTrue(outcome['thinking_cap_reached'])
                 self.assertTrue(outcome['answer_cap_reached'])
-                self.assertEqual(outcome['output_tokens'],10000)
+                self.assertEqual(outcome['output_tokens'],3000)
                 self.assertGreater(outcome['generated_answer_tokens'],0)
                 with self.assertRaises(ValueError): state.consume(tokens+[65])
 
-    def test_new_repetition_requires_four_copies_and_preserves_answer(self):
-        p=self.policy()
-        for size in (32,128):
-            block=list(range(100,100+size)); tokens=block*3+block[:-1]
-            state=BudgetState(p).consume(tokens)
-            self.assertFalse(state.loop.broken)
-            tokens += [block[-1]];state.consume(tokens)
-            self.assertEqual(state.loop.pattern_size,size)
-            self.assertEqual(state.forced_next(),p['close_id'])
-            tokens += [p['close_id']]+p['transition_ids']+[65]*600+[3]
-            state.consume(tokens)
-            self.assertEqual(state.phase,'done')
-            self.assertEqual(state.answer,600)
-            self.validate(state,tokens)
-        loop=ThinkingLoop()
-        for i in range(1000): loop.observe(100+i,i+1)
-        self.assertEqual(len(loop.tail),512)
+    def test_repeated_blocks_allow_natural_closure(self):
+        p = self.policy()
+        for size in (32, 128):
+            with self.subTest(size=size):
+                tokens = list(range(100, 100 + size)) * 4
+                state = BudgetState(p).consume(tokens)
+                self.assertIsNone(state.forced_next())
+                tokens += [65, p['close_id']] + p['transition_ids'] + [65, 3]
+                state.consume(tokens)
+                result = self.validate(state, tokens)
+                self.assertEqual(result['thinking_closure'], 'natural')
+                self.assertEqual(result['thinking_tokens'], size * 4 + 1)
+                for bad in [dict(thinking_closure='repetition'), dict(thinking_loop_breaker={}),
+                            dict(thinking_broken=True), dict(stop_reason='thinking_broken')]:
+                    with self.assertRaises(ValueError):
+                        validate_thinking_outcome(dict(result, **bad), p)
 
     def test_generation_view_never_changes_prepared_tokens_layout_or_policy(self):
         original=dict(token_ids=[100,101],boundaries=[0,1,2],question_positions=[1],
@@ -86,11 +83,11 @@ class AdaTreeGenerationTests(unittest.TestCase):
         self.assertEqual(original,before)
         for key in ('token_ids','boundaries','question_positions'):
             self.assertIs(effective[key],original[key])
-        self.assertEqual(effective['max_output_tokens'],10000)
-        self.assertEqual(effective[KEY]['thinking_cap'],8192)
+        self.assertEqual(effective['max_output_tokens'],3000)
+        self.assertEqual(effective[KEY]['thinking_cap'],2048)
         self.assertEqual(original[KEY]['thinking_cap'],15000)
         with self.assertRaises(ValueError):
-            output_budget.validate_policy(dict(effective[KEY],output_reserve=8192))
+            output_budget.validate_policy(dict(effective[KEY],output_reserve=2048))
 
     def adopt(self, root):
         args = fixture(root, 'longbench-v2', 4096)
@@ -109,7 +106,7 @@ class AdaTreeGenerationTests(unittest.TestCase):
             self.assertEqual(protocol['answer_generation'],answer_generation())
             self.assertNotIn('baseline_receipt',settings)
             self.assertEqual(rows[0][KEY]['thinking_cap'],15000)
-            self.assertEqual(generation_sample(collection.read(args.prepared/rows[0]['prepared']),protocol)[KEY]['thinking_cap'],8192)
+            self.assertEqual(generation_sample(collection.read(args.prepared/rows[0]['prepared']),protocol)[KEY]['thinking_cap'],2048)
             args.kv_chunk_size = 2048; args.percentages = [5,20,60]
             with self.assertRaisesRegex(ValueError,'parameters differ'): collection.adopt(args)
             for fail in (False,True):
@@ -133,7 +130,7 @@ class AdaTreeGenerationTests(unittest.TestCase):
                 self.assertEqual(engine.answer(dict(id='nocache',method='baseline',ratio=None),'nocache',seed=1),('record','ds'))
                 answer.assert_called_once_with(engine,1,baseline=True)
 
-    def test_shared_answer_path_passes_new_budget_and_loop_for_both_methods(self):
+    def test_shared_answer_path_passes_greedy_budget_for_both_methods(self):
         from runner.router.adatree import answer
         from runner.inputs.layout import stamp_sample
         sample=stamp_sample(dict(token_ids=list(range(576)),boundaries=[0,64,320,576],
@@ -157,8 +154,8 @@ class AdaTreeGenerationTests(unittest.TestCase):
                 engine.llm.collective_rpc.side_effect=lambda fn,**kw: ([{'rank':0},{'rank':1}] if fn==configure else [])
                 with patch.dict(sys.modules,{'runner.runtime.worker':NS(configure=configure,arm=arm,drain=drain)}), \
                         patch('runner.corpus.runtime.clean_capture'), \
-                        patch('runner.runtime.generation.generate',return_value=(output,.1,1.)) as generate, \
-                        patch('runner.runtime.generation.verify_diagnostics') as verify, \
+                        patch.object(generation,'generate',return_value=(output,.1,1.)) as generate, \
+                        patch.object(generation,'verify_diagnostics') as verify, \
                         patch('runner.router.adatree.validate_routing',return_value={'action':'tree-prophetkv-20'}) as routing, \
                         patch('runner.cache.setups.verify_retired',return_value=[]):
                     record,_=answer(engine,1,baseline=baseline)
@@ -166,8 +163,8 @@ class AdaTreeGenerationTests(unittest.TestCase):
                 self.assertEqual(generate.call_args.kwargs['sample'][KEY], p)
                 self.assertEqual(record[KEY],p)
                 self.assertEqual(record['prepared_generation_policy'],sample[KEY])
-                self.assertEqual(record['thinking_loop_breaker'],ADATREE_CONFIG)
-                self.assertEqual(record['max_output_tokens'],10000)
+                self.assertNotIn('thinking_loop_breaker',record)
+                self.assertEqual(record['max_output_tokens'],3000)
                 self.assertEqual(record['thinking_tokens'],128)
                 self.assertEqual(record['generated_answer_tokens'],1)
                 if baseline:
@@ -179,28 +176,27 @@ class AdaTreeGenerationTests(unittest.TestCase):
         self.assertEqual(sample,before)
 
 
-    def test_vllm_wire_scheduler_keeps_answer_after_8192_and_stops_at_10000(self):
+    def test_vllm_wire_scheduler_keeps_answer_after_2048_and_stops_at_3000(self):
         from vllm import SamplingParams
         from vllm.v1.request import Request, RequestStatus
         from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-        from runner.runtime.thinking_loop import KEY as LOOP_KEY
         from runner.runtime.thinking_budget import request_state, stopping_hook
         p=self.policy()
-        params=SamplingParams(max_tokens=10000,ignore_eos=True,extra_args={KEY:p,LOOP_KEY:ADATREE_CONFIG})
+        params=SamplingParams(**p['sampling'],seed=0,max_tokens=3000,ignore_eos=True,extra_args={KEY:p})
         wire=MsgpackDecoder(SamplingParams).decode(MsgpackEncoder().encode(params))
-        self.assertEqual(wire.max_tokens,10000)
-        self.assertEqual(wire.extra_args[LOOP_KEY],ADATREE_CONFIG)
+        self.assertEqual(wire.max_tokens,3000)
+        self.assertNotIn('thinking_loop_breaker', wire.extra_args)
         request=Request('new-budget',[65]*100,None,None,None,wire,None,3)
         stop=stopping_hook(Mock(side_effect=AssertionError('unmanaged request')),RequestStatus)
-        tokens=list(range(100,8292))+[p['close_id']]+p['transition_ids']
-        tokens += [65]*(10000-len(tokens))
+        tokens=list(range(100,2148))+[p['close_id']]+p['transition_ids']
+        tokens += [65]*(3000-len(tokens))
         for i,token in enumerate(tokens):
             request.append_output_token_ids(token)
-            self.assertEqual(stop(request,131072),i==9999)
-            if i==8191:
+            self.assertEqual(stop(request,131072),i==2999)
+            if i==2047:
                 state=request_state(request)
                 self.assertEqual(state.phase,'thinking')
                 self.assertEqual(state.forced_next(),p['close_id'])
         self.assertEqual(request.status,RequestStatus.FINISHED_LENGTH_CAPPED)
-        self.assertEqual(request_state(request).thinking,8192)
+        self.assertEqual(request_state(request).thinking,2048)
         self.assertGreater(request_state(request).answer,0)

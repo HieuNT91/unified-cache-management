@@ -1,4 +1,4 @@
-# AdaTreeV1.1 agent rules
+# AdaTreev1.2 agent rules
 
 Work only in this branch/worktree. Preserve the primary checkout, other worktrees,
 prepared datasets, accepted results and caches from existing experiments.
@@ -9,10 +9,11 @@ This branch runs Qwen3-32B RULER64K thinking and LongBench v2 with no-cache
 and fixed AdaTree at chunk4096/2048. Do not add fitting or configuration sweeps.
 Preserve original prepared token IDs, input/model/protocol hashes, independent
 chunk KV construction, all-layer alignment, cache immutability and retirement.
-Chunk boundaries are metadata, never inserted tokens. Prompt formatting, tokenization and generation behavior match AdaTreeV1.
+Chunk boundaries are metadata, never inserted tokens. Preserve prepared prompt formatting and tokenization.
 Git revision is not an execution or preparation gate; retain content/identity checks.
 
-Generation uses8192 thinking /10000 total tokens and loop breaker32..128 x4.
+Use the 0412 greedy policy with at most 2048 thinking tokens and 3000 total
+output tokens. Close thinking naturally or at the cap. Default to answer seed 0.
 Both methods use identical inputs, seeds and generation policy. Report committed
 results through `status.py`; default full, optional exact same-input intersection.
 

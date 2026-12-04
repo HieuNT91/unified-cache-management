@@ -17,7 +17,8 @@ from run_fixtures import fixture, GPUS
 
 class RuntimeCapacityTests(unittest.TestCase):
     def test_runtime_window_and_engine_settings_for_all_tp(self):
-        for dataset, tokens, blocks in [('longbench-v2', 124688, 1949), ('ruler-thinking', 75536, 1181)]:
+        for dataset, tokens, blocks in [('longbench-v2', 131072, 2048), ('ruler-thinking', 82304, 1286)]:
+            self.assertEqual(allocation(dataset)['output_tokens'], 3000)
             self.assertEqual(allocation(dataset)['kv_blocks'], blocks)
             for tp in (1, 2, 4):
                 for cached in (False, True):
@@ -38,19 +39,19 @@ class RuntimeCapacityTests(unittest.TestCase):
             raw = f'{GPUS[0]},Unlisted GPU,98304,98304'
             with patch('runner.operations.subprocess.check_output', side_effect=[raw, '']):
                 receipt = check_hardware(settings)
-            self.assertEqual(receipt['kv_bytes_per_rank'], 1949*64*262144)
-            self.assertEqual(receipt['required_mib_per_rank'], (weights+1949*64*262144)/.98/2**20)
+            self.assertEqual(receipt['kv_bytes_per_rank'], 2048*64*262144)
+            self.assertEqual(receipt['required_mib_per_rank'], (weights+2048*64*262144)/.98/2**20)
             self.assertEqual(receipt['workspace_validation'], 'runtime-kv-capacity-audit')
             for inventory, busy in [(raw.replace('98304', '80000'), ''), (raw, GPUS[0])]:
                 with patch('runner.operations.subprocess.check_output', side_effect=[inventory, busy]):
                     with self.assertRaises(ValueError): check_hardware(settings)
 
     def test_tp1_requires_rank_zero_and_enough_measured_blocks(self):
-        row = dict(rank=0, kv_tokens=124688, kv_blocks=1949, block_size=64,
+        row = dict(rank=0, kv_tokens=131072, kv_blocks=2048, block_size=64,
                    rope=[dict(formula_bitwise_equal=True, table_positions=131072)]*64)
         validate_initialization([row], 'longbench-v2', tp=1)
-        validate_initialization([dict(row, kv_blocks=2000)], 'longbench-v2', tp=1)
-        for bad in (dict(row, kv_blocks=1948), dict(row, rank=1), dict(row, kv_tokens=131072)):
+        validate_initialization([dict(row, kv_blocks=2050)], 'longbench-v2', tp=1)
+        for bad in (dict(row, kv_blocks=2047), dict(row, rank=1), dict(row, kv_tokens=124688)):
             with self.assertRaises(ValueError): validate_initialization([bad], 'longbench-v2', tp=1)
         with self.assertRaises(ValueError): validate_initialization([row, row], 'longbench-v2', tp=1)
 
@@ -72,7 +73,7 @@ class RuntimeCapacityTests(unittest.TestCase):
             collection.adopt(args)
             protocol, rows = collection.stage(args.root, 'tree')
             llm = Mock()
-            llm.collective_rpc.return_value = [dict(rank=0, kv_tokens=124688, kv_blocks=1948,
+            llm.collective_rpc.return_value = [dict(rank=0, kv_tokens=131072, kv_blocks=2047,
                 block_size=64, rope=[dict(formula_bitwise_equal=True,table_positions=131072)]*64)]
             for phase in ('cached', 'baseline'):
                 with patch.dict(sys.modules, {'runner.runtime.worker': NS(setup=Mock())}), \
@@ -80,7 +81,7 @@ class RuntimeCapacityTests(unittest.TestCase):
                         patch('runner.runtime.generation.generate') as generate:
                     with self.assertRaisesRegex(ValueError, 'capacity'):
                         Engine(args.root/'tree', protocol, 0, phase, phase, rows)
-                self.assertEqual(start.call_args.args[0]['max_model_len'], 124688)
+                self.assertEqual(start.call_args.args[0]['max_model_len'], 131072)
                 self.assertEqual(start.call_args.args[0]['cpu_offload_gb'], 0)
                 generate.assert_not_called()
             self.assertEqual(path.read_bytes(), before)
