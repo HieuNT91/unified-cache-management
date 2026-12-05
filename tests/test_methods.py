@@ -235,3 +235,14 @@ class BaselineSelectionTests(unittest.TestCase):
             logits = torch.einsum('hd,khd->hk', q[r], keys[:C + r + 1]) * D ** -.5
             want[i] = logits.softmax(-1)[:, :C].sum(0)
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+
+class LinkStrengthTilingTests(unittest.TestCase):
+    def test_row_tiles_match_the_full_band(self):
+        from ucm.sparse.prophetkv.selection import F3Recorder
+        torch.manual_seed(0)
+        T, H, Hk, D = 301, 4, 2, 16
+        q, k = torch.randn(T, H * D), torch.randn(T, Hk * D)
+        full = F3Recorder(tuple(range(T)), D, 8); full.add_layer(0, q, k)
+        tiled = F3Recorder(tuple(range(T)), D, 8); tiled.ROWS = 64; tiled.add_layer(0, q, k)
+        torch.testing.assert_close(tiled.acc, full.acc, rtol=1e-5, atol=1e-6)

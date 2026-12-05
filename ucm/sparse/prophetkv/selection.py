@@ -57,6 +57,7 @@ class F3Recorder:
     the one evaluated there. Under tensor parallelism each rank sums its own heads; result() all-reduces the sum and
     the head count, so every rank holds the same F3."""
     DEPTH_FRACTION = 0.25
+    ROWS = 4096  # chunks longer than this compute the band in row tiles
 
     def __init__(self, tokens, head_dim, num_layers, W=16):
         self.key = hash(tokens); self.T = len(tokens); self.D = head_dim; self.W = W
@@ -73,13 +74,16 @@ class F3Recorder:
         g = q.shape[1] // kv.shape[1]; dev = query.device
         if self.acc is None:
             self.acc = torch.zeros(T, device=dev, dtype=torch.float32)
-        mask = torch.ones(T, T, dtype=torch.bool, device=dev).triu(1)
         ar = torch.arange(T, device=dev); jj = ar[:, None] - torch.arange(1, 2 * W + 1, device=dev)[None, :]
+        mask = torch.ones(T, T, dtype=torch.bool, device=dev).triu(1) if T <= self.ROWS else None
         for h in range(q.shape[1]):
-            lg = (q[:, h].float() @ kv[:, h // g].float().T) / math.sqrt(self.D)
-            lg.masked_fill_(mask, float('-inf')); lg[:, :4] = float('-inf'); lg[:4] = 0
-            A = lg.softmax(-1); del lg
-            B = torch.where(jj >= 4, A.gather(1, jj.clamp(min=0)), torch.zeros((), device=dev)); del A
+            if mask is not None:
+                lg = (q[:, h].float() @ kv[:, h // g].float().T) / math.sqrt(self.D)
+                lg.masked_fill_(mask, float('-inf')); lg[:, :4] = float('-inf'); lg[:4] = 0
+                A = lg.softmax(-1); del lg
+                B = torch.where(jj >= 4, A.gather(1, jj.clamp(min=0)), torch.zeros((), device=dev)); del A
+            else:
+                B = self.band_tiled(q[:, h].float(), kv[:, h // g].float(), jj)
             CB = B.cumsum(1); num = torch.zeros(T, device=dev); den = torch.zeros(T, device=dev)
             for k in range(min(W, T)):
                 hi = CB[:, k + W - 1]; lo = CB[:, k - 1] if k > 0 else torch.zeros_like(hi)
@@ -87,6 +91,25 @@ class F3Recorder:
             self.acc.add_(num / den.clamp(min=1e-9)); self.heads += 1
         self.seen += 1
         return self.seen == self.L
+
+    def band_tiled(self, q, k, jj):
+        """B = the 2W-wide sub-diagonal band of the causal attention of one head, ROWS query rows at a time (a long
+        document-layout chunk would not fit T x T in memory). Row i < 4 is excluded exactly as above (all its band
+        entries fall on the first 4 keys), and each row's softmax runs over keys <= i only, which the full version
+        reaches by masking (exp(-inf) = 0)."""
+        T = len(q); dev = q.device
+        B = torch.zeros(T, jj.shape[1], device=dev, dtype=torch.float32)
+        for r0 in range(0, T, self.ROWS):
+            r1 = min(r0 + self.ROWS, T)
+            lg = (q[r0:r1] @ k[:r1].T) / math.sqrt(self.D)
+            lg.masked_fill_(torch.arange(r1, device=dev)[None, :] > torch.arange(r0, r1, device=dev)[:, None],
+                            float('-inf'))
+            lg[:, :4] = float('-inf')
+            live = torch.arange(r0, r1, device=dev) >= 4
+            A = torch.zeros_like(lg); A[live] = lg[live].softmax(-1); del lg
+            j = jj[r0:r1]
+            B[r0:r1] = torch.where(j >= 4, A.gather(1, j.clamp(min=0)), torch.zeros((), device=dev)); del A
+        return B
 
     def result(self):
         from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
