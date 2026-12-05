@@ -7,7 +7,8 @@ import re
 import statistics
 import time
 
-SCORERS = ('exact_match', 'choice', 'reference_coverage', 'contains_any', 'longbench_v2', 'ruler_all', 'ruler_any')
+SCORERS = ('exact_match', 'choice', 'reference_coverage', 'contains_any', 'longbench_v2', 'ruler_all', 'ruler_any',
+           'subspan_em')
 EVALUATION_FIELDS = {'subtask', 'references', 'scoring'}
 
 
@@ -50,10 +51,22 @@ def extract_choice(answer):
     return matches[0] if len(set(matches)) == 1 else None
 
 
+def squad_normalize(text):
+    """SQuAD answer normalisation (lost-in-the-middle metrics.py, HELMET utils.py)."""
+    import string
+    text = ''.join(ch for ch in text.lower() if ch not in set(string.punctuation))
+    return ' '.join(re.sub(r'\b(a|an|the)\b', ' ', text).split())
+
+
 def score_answer(answer, evaluation):
     references, scorer = evaluation['references'], evaluation['scoring']
     if not references:
         return None
+    if scorer == 'subspan_em':
+        # best_subspan_em of Lost in the Middle (answer cut at the first newline) = HELMET substring_exact_match
+        # with generation stopped at a newline.
+        prediction = squad_normalize(answer.split('\n')[0].strip())
+        return float(any(squad_normalize(r) in prediction for r in references))
     if scorer in ('ruler_all', 'ruler_any'):
         hits = [reference.lower() in answer.lower() for reference in references]
         return sum(hits)/len(hits) if scorer == 'ruler_all' else float(any(hits))

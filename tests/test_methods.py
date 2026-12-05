@@ -206,3 +206,32 @@ class ReplayTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BaselineSelectionTests(unittest.TestCase):
+    def test_epic_positions(self):
+        from ucm.sparse.prophetkv.selection import epic_positions
+        b = [0, 128, 640, 1024, 1600, 2000]  # reused chunks 512, 384, 576; suffix 400
+        for ratio in (0.1, 0.15, 0.2, 0.3, 1.0):
+            sel = epic_positions(b, ratio)
+            self.assertEqual(len(sel), math.floor(1472 * ratio))
+            self.assertEqual(sel, sorted(set(sel)))
+            for a, z in zip(b[1:-2], b[2:-1]):
+                mine = [p for p in sel if a <= p < z]
+                self.assertEqual(mine, list(range(a, a + len(mine))))  # a head of the chunk
+                self.assertLessEqual(abs(len(mine) - (z - a) * len(sel) / 1472), 1)
+        self.assertEqual(epic_positions(b, 1.0), list(range(128, 1600)))
+
+    def test_infoflow_attention(self):
+        from ucm.sparse.prophetkv.selection import infoflow_attention
+        torch.manual_seed(0)
+        C, S, H, Hk, D = 50, 12, 8, 2, 16
+        q, ck, ks = torch.randn(S, H, D), torch.randn(C, Hk, D), torch.randn(S, Hk, D)
+        rows = torch.tensor([3, 7, 11])
+        got = infoflow_attention(q[rows], ck, ks, rows, D ** -.5, row_tile=2)
+        keys = torch.cat((ck, ks)).repeat_interleave(H // Hk, dim=1)
+        want = torch.zeros(len(rows), C)
+        for i, r in enumerate(rows.tolist()):
+            logits = torch.einsum('hd,khd->hk', q[r], keys[:C + r + 1]) * D ** -.5
+            want[i] = logits.softmax(-1)[:, :C].sum(0)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)

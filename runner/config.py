@@ -1,18 +1,22 @@
 """Method registry and engine configuration; importable without CUDA.
 
-Four methods, each a fixed published (or our) algorithm with one knob, the recompute ratio:
+Six methods, each a fixed published (or our) algorithm with one knob, the recompute ratio:
   full        dense prefill of the whole prompt, no KV reuse, no connector.
   prophetkv   ProphetKV: the question probes the stale cache through every layer; top-k by mean attention.
   cacheblend  CacheBlend (paper code): layers 0-1 recomputed for every token; top-k by the layer-1 value deviation.
   treekv      ours: probe from the question to the end of the prompt (first 4 tokens of every reused chunk
               recomputed in the probe), min-Cartesian tree over construction-time link strength, need-based top-k
               with those 4 tokens counted inside the budget; question mask and RMASK during recomputation.
+  epic        EPIC / LegoLink (ICML'25) at a matched budget: the first tokens of every reused chunk, in proportion to
+              its length (InfoFlow's 'EPIC (15%)' rule).
+  infoflow    InfoFlow KV (ICML'26): the question probes the stale cache up to layer 25; top-k by the per-key L2 norm
+              over question rows of the head-mean attention at layers 22-25 (the authors' code).
 Every cached method recomputes floor(ratio * eligible) context tokens, eligible = all reused context tokens
 (chunk 0, the exact prefix, is never reused). The fresh suffix is always computed.
 """
 from runner.profiles import PROFILES
 
-METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv')
+METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow')
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).
@@ -78,8 +82,11 @@ def validate_sample(sample, window, chunk_size=None):
     if any(b % BLOCK for b in bounds[:-1]) or bounds[-1] - bounds[-2] < 256:
         raise ValueError('Context must be block aligned with at least 256 fresh tokens')
     sizes = [b - a for a, b in zip(bounds[:-2], bounds[1:-1])]
-    if chunk_size is not None and (sample.get('chunk_size') != chunk_size or any(s != chunk_size for s in sizes[:-1])
-                                   or sizes[-1] > chunk_size):
+    if chunk_size == 0:  # document layout: one chunk per retrieved passage (variable sizes, block aligned)
+        if sample.get('chunk_size') != 0 or sample.get('layout') != 'document':
+            raise ValueError('Chunk size 0 is the document layout')
+    elif chunk_size is not None and (sample.get('chunk_size') != chunk_size or any(s != chunk_size for s in sizes[:-1])
+                                     or sizes[-1] > chunk_size):
         raise ValueError(f'Context chunks must be {chunk_size} tokens (the last one at most)')
     if max(sizes) > PREFILL_BUDGET:
         raise ValueError('A context chunk exceeds the prefill step budget')

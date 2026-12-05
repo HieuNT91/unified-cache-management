@@ -9,7 +9,7 @@ from .selection import RequestState
 from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
-METHODS = ('prophetkv', 'cacheblend', 'treekv')
+METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow')
 
 class ProphetKV(Blend):
     def __init__(self,config,role):

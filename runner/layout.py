@@ -23,3 +23,16 @@ def boundaries(length, first_question, chunk_size):
     if len(bounds) < 4:
         raise ValueError('Prompt is too short for two context chunks at this chunk size')
     return bounds
+
+
+def document_boundaries(length, first_question, starts):
+    """Document layout: one reusable chunk per retrieved document. `starts` are the token positions where documents
+    begin (the first one ends chunk 0, the exact prefix holding the instruction). Engine KV blocks are 64 tokens, so
+    every start is rounded down to a multiple of 64 (a chunk may begin with up to 63 tokens of the previous document);
+    starts that round onto the same block merge. The context ends as in the plain layout."""
+    end = context_end(length, first_question)
+    cuts = sorted({s // BLOCK * BLOCK for s in starts if 0 < s // BLOCK * BLOCK < end})
+    bounds = [0] + cuts + [end, length]
+    if len(bounds) < 4:
+        raise ValueError('Prompt is too short for two context chunks')
+    return bounds

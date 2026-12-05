@@ -52,6 +52,11 @@ def verify_diagnostics(workers, sample, method, ratio, tp, num_layers):
                     or not set(forced) <= set(selected)):
                 raise RuntimeError('Invalid TreeKV selection')
             reference = selected
+        elif method == 'epic':
+            from ucm.sparse.prophetkv.selection import epic_positions
+            reference = epic_positions(b, ratio)
+            if len(reference) != count:
+                raise RuntimeError('Invalid EPIC budget')
         else:
             reference = stable_topk(scores, prefix, count)
         if selected != reference or event['alignment_count'] != num_layers:

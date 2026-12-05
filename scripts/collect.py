@@ -71,7 +71,7 @@ def load(table, manifest, final, machines=None):
         shards['complete'] += (plan_path.parent / 'complete.json').exists()
     if len(common) != 1:
         raise RuntimeError(f'{len(common)} different sweep identities (inputs/model/code/window/chunk) in {table}')
-    order = ['full'] + [f'{m}-{p}' for m in ('prophetkv', 'cacheblend', 'treekv') for p in range(1, 101)]
+    order = ['full'] + [f'{m}-{p}' for m in ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow') for p in range(1, 101)]
     configs = sorted({n for names in groups for n in names}, key=order.index)
     if len(configs) != sum(len(names) for names in groups):
         raise RuntimeError('A configuration appears in two shard groups')

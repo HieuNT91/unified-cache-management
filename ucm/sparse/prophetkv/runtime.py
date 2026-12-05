@@ -8,12 +8,17 @@
   cacheblend  CacheBlend (YaoJiayi/CacheBlend, vllm_blend/vllm/attention/backends/xformers.py): every context token
               is recomputed at layer 0 and layer 1 (its fresh K/V replace the stale K/V of those two layers);
               score = squared L2 distance between fresh and stale layer-1 values, summed over heads and dims.
+  epic        EPIC / LegoLink (ICML'25) at a matched budget: the first tokens of every reused chunk, proportional to the
+              chunk length (selection.epic_positions); no probe.
+  infoflow    InfoFlow KV (ICML'26, tx467/InfoFlow-KV): the question rows run on the stale cache up to layer 25; at
+              layers 22-25, s_j = sqrt(sum_i (mean_h A_hij)^2) with softmax over context + causal suffix keys, mean over
+              layers; global top-k.
 Every method recomputes floor(ratio * eligible) context tokens; eligible = reused context (chunk 0 is exact).
 """
 import math
 import time
 import torch
-from .selection import context_importance, select, LayerAlignment
+from .selection import context_importance, select, LayerAlignment, epic_positions, infoflow_attention, INFOFLOW_LAYERS
 
 S4 = 4  # forced leading tokens of every reused chunk (TreeKV)
 
@@ -175,6 +180,7 @@ def probe(sparse, query_budget=16384):
     residual = None
     qp = torch.tensor(readers(sparse), device=device)
     s4 = sparse.method == 'treekv'
+    infoflow = sparse.method == 'infoflow'
     if s4:
         # The first S4 tokens of every reused chunk are the sinks every later token of the chunk attends; left stale
         # they distort the probe's reading of the whole chunk. They are recomputed layer by layer alongside the
@@ -210,12 +216,22 @@ def probe(sparse, query_budget=16384):
                              positions[a:a + query_budget]) for a in range(0, n_suffix, query_budget)]
         q, k, v, residual = (torch.cat([part[j] for part in projected]) for j in range(4))
         del projected
-        layer_scores = torch.zeros_like(scores)
-        for a in range(0, len(qp), query_budget):
-            rows = qp[a:a + query_budget]
-            layer_scores.add_(context_importance(q[rows], ck), alpha=len(rows) / len(qp))
-        scores.add_(layer_scores)
-        del layer_scores
+        if infoflow:
+            if i in INFOFLOW_LAYERS:
+                heads = q.shape[1] * tp_group().world_size
+                acc = all_reduce(infoflow_attention(q[qp], ck, k, qp, 1.0 / math.sqrt(head_dim(layer)))) / heads
+                scores.add_(acc.pow(2).sum(0).sqrt())
+                del acc
+            if i == INFOFLOW_LAYERS[-1]:  # the authors' scorer stops the forward after the last scoring layer
+                del ck, cv, q, k, v
+                break
+        else:
+            layer_scores = torch.zeros_like(scores)
+            for a in range(0, len(qp), query_budget):
+                rows = qp[a:a + query_budget]
+                layer_scores.add_(context_importance(q[rows], ck), alpha=len(rows) / len(qp))
+            scores.add_(layer_scores)
+            del layer_scores
         full_k = torch.cat((ck, k)); full_v = torch.cat((cv, v))
         next_hidden, next_residual = [], []
         for a in range(0, n_suffix, query_budget):
@@ -232,15 +248,22 @@ def probe(sparse, query_budget=16384):
     torch.cuda.synchronize()
     # Each rank owns an equal share of the Q heads: average the local head means over the TP group, so every rank
     # repairs the same tokens.
-    scores = all_reduce(scores.div_(len(model.layers))) / tp_group().world_size
+    if infoflow:  # heads were averaged across ranks per layer: every rank holds the same scores
+        scores.div_(len(INFOFLOW_LAYERS))
+    else:
+        scores = all_reduce(scores.div_(len(model.layers))) / tp_group().world_size
     extra = {}
     if sparse.method == 'treekv':
         eligible, selected, extra = tree_selection(sparse, scores, b)
     else:
         eligible = scores[b[1]:]
         selected = broadcast(select(eligible, b[1], sparse.ratio))
-    return eligible, selected, dict(probe_rows=len(qp), probe_seconds=time.perf_counter() - started,
-                                    normalization='all_context_keys', fusion='mean_layers_fp32', **extra)
+    if infoflow:
+        extra = dict(normalization='context_and_causal_suffix_keys', fusion='mean_layers_of_row_l2',
+                     score_layers=list(INFOFLOW_LAYERS))
+    else:
+        extra = dict(normalization='all_context_keys', fusion='mean_layers_fp32', **extra)
+    return eligible, selected, dict(probe_rows=len(qp), probe_seconds=time.perf_counter() - started, **extra)
 
 
 @torch.inference_mode()
@@ -306,6 +329,14 @@ def cacheblend(sparse, query_budget=16384):
                                      check_layer=1, fresh_layers=[0, 1], deviation='sum_sq_value')
 
 
+def epic(sparse):
+    """EPIC selection: positions only (selection.epic_positions); scores are zero (no importance is computed)."""
+    b = sparse.request.boundaries
+    device = sparse.model.embed_tokens.weight.device
+    selected = torch.tensor(epic_positions(b, sparse.ratio), device=device, dtype=torch.long)
+    return torch.zeros(b[-2] - b[1], device=device), selected, dict(rule='chunk_head_proportional')
+
+
 def record(sparse, scores, selected, **extra):
     meta = sparse.request
     b = meta.boundaries
@@ -317,7 +348,8 @@ def record(sparse, scores, selected, **extra):
 
 def select_positions(sparse):
     """Run the active method's selection, then make sure every layer is loaded and rotated before repair."""
-    scores, selected, extra = cacheblend(sparse) if sparse.method == 'cacheblend' else probe(sparse)
+    run = dict(cacheblend=cacheblend, epic=epic).get(sparse.method, probe)
+    scores, selected, extra = run(sparse)
     for i in range(len(sparse.model.layers)):
         sparse.connector.wait_for_layer_load(f'model.layers.{i}.self_attn.attn')
     record(sparse, scores, selected, **extra)

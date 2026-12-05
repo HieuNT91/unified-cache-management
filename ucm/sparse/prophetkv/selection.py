@@ -150,6 +150,44 @@ def select(scores,prefix,ratio):
     return (torch.argsort(scores,descending=True,stable=True)[:count]+prefix).sort().values
 
 
+INFOFLOW_LAYERS = (22, 23, 24, 25)  # InfoFlow KV default for Qwen and Llama (scripts/inference_with_recompute_kv.py)
+
+
+def infoflow_attention(q, ck, ks, rows, scale, row_tile=64):
+    """InfoFlow KV scorer input (models/qwen/kv_cache/importance_scorer.py): attention of the reader rows q [n, H, D]
+    over the context keys ck [C, Hkv, D] and the fresh suffix keys ks [S, Hkv, D] up to each row (rows: suffix-relative
+    indices), softmax in fp32 over all those keys, then the context part only. Returns the per-row SUM over the local
+    query heads [n, C]; the caller averages heads across tensor-parallel ranks."""
+    n, H, D = q.shape
+    Hk = ck.shape[1]; g = H // Hk; C = len(ck)
+    keys = torch.cat((ck, ks))
+    index = torch.arange(len(keys), device=q.device)
+    acc = torch.zeros(n, C, device=q.device, dtype=torch.float32)
+    for a in range(0, n, row_tile):
+        z = min(a + row_tile, n)
+        hidden = index[None, :] > (C + rows[a:z])[:, None]
+        for h in range(Hk):
+            logits = torch.einsum('ngd,kd->ngk', q[a:z, h * g:(h + 1) * g].float(), keys[:, h].float()) * scale
+            logits.masked_fill_(hidden[:, None, :], float('-inf'))
+            acc[a:z] += logits.softmax(-1)[..., :C].sum(1)
+    return acc
+
+
+def epic_positions(bounds, ratio):
+    """EPIC / LegoLink chunk-head rule at a matched budget (InfoFlow's 'EPIC (15%)', lego2): the first n_c tokens of
+    every reused chunk, n_c proportional to the chunk length, sum n_c = floor(ratio * eligible) (largest remainder,
+    ties to the earlier chunk). Chunk 0 is the exact prefix and the fresh suffix is always computed."""
+    b = list(bounds)
+    starts, lengths = b[1:-2], [z - a for a, z in zip(b[1:-2], b[2:-1])]
+    eligible = b[-2] - b[1]
+    count = math.floor(eligible * ratio)
+    quota = [count * n // eligible for n in lengths]
+    order = sorted(range(len(lengths)), key=lambda c: (-(count * lengths[c] % eligible), c))
+    for c in order[:count - sum(quota)]:
+        quota[c] += 1
+    return [a + i for a, n in zip(starts, quota) for i in range(n)]
+
+
 def request_mask(positions,selected,prefix,end,hits,block_size=64):
     if torch.any(positions<prefix) or len(selected)!=len(torch.unique(selected)) or torch.any(selected<prefix) or torch.any(selected>=end):
         raise ValueError('Invalid request selection positions')
