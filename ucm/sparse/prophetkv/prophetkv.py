@@ -140,6 +140,17 @@ class ProphetKV(Blend):
             self._mask_allowed=(rid,allowed)
         return self._mask_allowed[1]
 
+    def mask_plans(self,device,kv_rows):
+        """TreeKV's RMASK and question-mask plans depend only on the step's positions, the boundaries and the
+        selection, so they are built at the first layer of a step and reused by every later layer."""
+        from .attention import rmask_plan, suffix_plan
+        key=(self.request.request_id,self.step_start,self.step_end,kv_rows)
+        if getattr(self,'_mask_plans',None) is None or self._mask_plans[0]!=key:
+            b=self.request.boundaries
+            self._mask_plans=(key,(rmask_plan(self.fusion_positions,b,self.coverage_selected,kv_rows),
+                                   suffix_plan(self.fusion_positions,b,self.mask_allowed(device))))
+        return self._mask_plans[1]
+
     def record_layer(self,name,positions):
         if not torch.equal(positions,self.step_positions):
             raise RuntimeError('Layer selected-set mismatch')
@@ -158,7 +169,7 @@ class ProphetKV(Blend):
             for name in ('request','req','prompt_token_ids','prompt_blocks','coverage_selected',
                          'step_positions','full_slots','prefix_blocks','current_positions',
                          'fusion_positions','fusion_slots','fusion_zero','fusion_q_len',
-                         'fusion_k_len','skipped_slots','attn_metadata'):
+                         'fusion_k_len','skipped_slots','attn_metadata','_mask_plans'):
                 setattr(self,name,None)
         if hasattr(self,'connector'):
             self.connector.retire_worker_request(request_id)

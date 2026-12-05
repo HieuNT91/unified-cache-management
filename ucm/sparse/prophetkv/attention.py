@@ -31,42 +31,53 @@ def dense_reference(q, k, v, positions):
     return torch.einsum('qhgk,khd->qhgd', scores.softmax(-1), v.float()).reshape_as(q)
 
 
-def masked_suffix_attention(query, k, v, positions, bounds, allowed, scale, out):
+def suffix_plan(positions, bounds, allowed):
+    """Question-mask plan of one prefill step (identical at every layer): the prompt-suffix rows, their contiguous
+    position range and the varlen offsets of the two FlashAttention calls. None when the step has no suffix row."""
+    ctx = int(bounds[-2])
+    rows = torch.nonzero(positions >= ctx)[:, 0]
+    if len(rows) == 0:
+        return None
+    a, z = int(positions[rows[0]]), int(positions[rows[-1]]) + 1
+    if z - a != len(rows):
+        raise RuntimeError('Masked suffix rows must be contiguous')
+    dev = positions.device
+    i32 = lambda x: torch.tensor(x, device=dev, dtype=torch.int32)
+    return dict(rows=rows, ctx=ctx, z=z, allowed=allowed, cq=i32([0, len(rows)]), ckA=i32([0, len(allowed)]),
+                ckB=i32([0, z - ctx]))
+
+
+def masked_suffix_attention(query, k, v, plan, scale, out):
     """Question mask: prompt-suffix rows (positions >= ctx) attend only the context keys in `allowed` (chunk 0 and
     the recomputed positions) and the causal suffix; reused stale keys are hidden. Rows < ctx keep the output already
     in `out`. Two varlen FlashAttention calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions."""
     from vllm.vllm_flash_attn import flash_attn_varlen_func
-    ctx = int(bounds[-2])
-    rows = torch.nonzero(positions >= ctx)[:, 0]
-    if len(rows) == 0:
+    if plan is None:
         return
-    a, z = int(positions[rows[0]]), int(positions[rows[-1]]) + 1
-    if z - a != len(rows):
-        raise RuntimeError('Masked suffix rows must be contiguous')
+    rows, ctx, z, allowed = plan['rows'], plan['ctx'], plan['z'], plan['allowed']
     q = query[rows]
 
-    def run(kk, vv, causal):
-        cq = torch.tensor([0, len(q)], device=q.device, dtype=torch.int32)
-        ck = torch.tensor([0, len(kk)], device=q.device, dtype=torch.int32)
-        return flash_attn_varlen_func(q, kk, vv, max_seqlen_q=len(q), cu_seqlens_q=cq, max_seqlen_k=len(kk),
+    def run(kk, vv, ck, causal):
+        return flash_attn_varlen_func(q, kk, vv, max_seqlen_q=len(q), cu_seqlens_q=plan['cq'], max_seqlen_k=len(kk),
                                       cu_seqlens_k=ck, softmax_scale=scale, causal=causal, return_softmax_lse=True)
-    oA, lA = run(k[allowed], v[allowed], False)
-    oB, lB = run(k[ctx:z], v[ctx:z], True)
+    oA, lA = run(k[allowed], v[allowed], plan['ckA'], False)
+    oB, lB = run(k[ctx:z], v[ctx:z], plan['ckB'], True)
     lA = lA.transpose(0, 1)[..., None].float(); lB = lB.transpose(0, 1)[..., None].float()
     m = torch.maximum(lA, lB); wA = (lA - m).exp(); wB = (lB - m).exp()
     merged = ((oA.float() * wA + oB.float() * wB) / (wA + wB)).to(out.dtype)
     out.view(len(query), *q.shape[1:])[rows] = merged
 
 
-def rmask_attention(query, k, v, positions, bounds, recomputed, scale, out):
-    """RMASK: one ragged sequence per chunk. The allowed keys of chunk c (chunk 0, earlier recomputed positions,
-    own causal prefix) are gathered in position order and each query's position is remapped to its index in that
-    gather, so positional causality is exactly 'allowed and earlier'. Kernel calls pack at most len(k) gathered rows,
-    bounding the temporary K/V copies to one prompt's K/V. Suffix rows are left to masked_suffix_attention."""
-    dev = query.device; b = torch.as_tensor(bounds, device=dev); ctx = int(b[-2]); b1 = int(b[1])
+def rmask_plan(positions, bounds, recomputed, kv_rows):
+    """RMASK plan of one prefill step (identical at every layer, so built once per step): one ragged sequence per
+    chunk. The allowed keys of chunk c (chunk 0, earlier recomputed positions, own causal prefix) are gathered in
+    position order and each query's position is remapped to its index in that gather, so positional causality is
+    exactly 'allowed and earlier'. Kernel calls pack at most kv_rows (= len(k)) gathered rows, bounding the temporary
+    K/V copies to one prompt's K/V. Suffix rows are left to the question mask. None when no context row is computed."""
+    dev = positions.device; b = torch.as_tensor(bounds, device=dev); ctx = int(b[-2]); b1 = int(b[1])
     rows = torch.nonzero(positions < ctx)[:, 0]
     if len(rows) == 0:
-        return
+        return None
     p = positions[rows]
     if not bool((p[1:] > p[:-1]).all()):
         raise RuntimeError('RMASK: recomputed rows must be sorted by position')
@@ -86,21 +97,31 @@ def rmask_attention(query, k, v, positions, bounds, recomputed, scale, out):
         off += len(idx); r0 += n
     i32 = lambda x: torch.tensor(x, device=dev, dtype=torch.int32)
     qs, qn, ks, kn = i32(q_start), i32(q_len), i32(kv_start), i32(kv_len)
-    q = query[rows].contiguous(); o = torch.empty_like(q); qpos = qpos.to(torch.int64); maxq = max(q_len)
-    first = 0
+    packs, first = [], 0
     while first < len(kv_len):
         last = first
-        while last < len(kv_len) and kv_start[last] + kv_len[last] - kv_start[first] <= len(k):
+        while last < len(kv_len) and kv_start[last] + kv_len[last] - kv_start[first] <= kv_rows:
             last += 1
         if last == first:
             raise RuntimeError('RMASK: a chunk gather exceeds the available KV rows')
-        idx = torch.cat(kv_idx[first:last])
         # Full Q/O and global query offsets keep each chunk's query tiles identical to a single call; only the
-        # KV offsets are rebased, and each gather is released before the next.
-        positional_attention(q, k[idx].contiguous(), v[idx].contiguous(), o, qs[first:last], qn[first:last],
-                             ks[first:last] - kv_start[first], kn[first:last], qpos, maxq, is_causal=True,
-                             sm_scale=scale)
+        # KV offsets are rebased.
+        packs.append((torch.cat(kv_idx[first:last]), qs[first:last], qn[first:last],
+                      ks[first:last] - kv_start[first], kn[first:last]))
         first = last
+    return dict(rows=rows, qpos=qpos.to(torch.int64), maxq=max(q_len), packs=packs)
+
+
+def rmask_attention(query, k, v, plan, scale, out):
+    """RMASK attention of the context rows of one step from its precomputed plan; each gather is released before
+    the next."""
+    if plan is None:
+        return
+    rows = plan['rows']
+    q = query[rows].contiguous(); o = torch.empty_like(q)
+    for idx, qs, qn, ks, kn in plan['packs']:
+        positional_attention(q, k[idx].contiguous(), v[idx].contiguous(), o, qs, qn, ks, kn, plan['qpos'],
+                             plan['maxq'], is_causal=True, sm_scale=scale)
     out.view(len(query), *q.shape[1:])[rows] = o
 
 
@@ -140,10 +161,9 @@ def install(layer, sparse):
             k = k_cache[slots // sparse.block_size, slots % sparse.block_size]
             v = v_cache[slots // sparse.block_size, slots % sparse.block_size]
         if sparse.masks:
-            rmask_attention(query, k, v, sparse.fusion_positions, sparse.request.boundaries,
-                            sparse.coverage_selected, impl.scale, output)
-            masked_suffix_attention(query, k, v, sparse.fusion_positions, sparse.request.boundaries,
-                                    sparse.mask_allowed(query.device), impl.scale, output)
+            rplan, splan = sparse.mask_plans(query.device, len(k))
+            rmask_attention(query, k, v, rplan, impl.scale, output)
+            masked_suffix_attention(query, k, v, splan, impl.scale, output)
         elif not contiguous:
             positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
                                  sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,
