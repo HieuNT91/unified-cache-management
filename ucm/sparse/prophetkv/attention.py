@@ -162,8 +162,14 @@ def install(layer, sparse):
             v = v_cache[slots // sparse.block_size, slots % sparse.block_size]
         if sparse.masks:
             rplan, splan = sparse.mask_plans(query.device, len(k))
+            if not sparse.question_mask:
+                # treekv_noqm: every row first gets plain positional attention; RMASK then overwrites the context rows.
+                positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
+                                     sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,
+                                     sm_scale=impl.scale)
             rmask_attention(query, k, v, rplan, impl.scale, output)
-            masked_suffix_attention(query, k, v, splan, impl.scale, output)
+            if sparse.question_mask:
+                masked_suffix_attention(query, k, v, splan, impl.scale, output)
         elif not contiguous:
             positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
                                  sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,

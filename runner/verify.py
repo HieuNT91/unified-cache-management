@@ -1,7 +1,7 @@
 """Independent CPU replay of each TP rank's prefill progress, selection and per-layer recomputed sets."""
 import math
 
-from runner.config import PREFILL_BUDGET
+from runner.config import PREFILL_BUDGET, TREEKV
 
 
 def stable_topk(scores, prefix, count):
@@ -43,7 +43,7 @@ def verify_diagnostics(workers, sample, method, ratio, tp, num_layers):
             raise RuntimeError('TP ranks disagree on selection scores')
         common_scores = scores
         count = math.floor(len(scores) * ratio)
-        if method == 'treekv':
+        if method in TREEKV:
             # The tree is built from construction-time link strength (not exported): check the budget, the range
             # and the forced chunk-start tokens, which are counted inside the budget.
             forced = [x + i for x in b[1:-2] for i in range(4) if x + i < end]

@@ -173,6 +173,8 @@ def select(scores,prefix,ratio):
     return (torch.argsort(scores,descending=True,stable=True)[:count]+prefix).sort().values
 
 
+# TreeKV and its diagnostic variant without the question mask (same selection, same RMASK).
+TREEKV = ('treekv', 'treekv_noqm')
 INFOFLOW_LAYERS = (22, 23, 24, 25)  # InfoFlow KV default for Qwen and Llama (scripts/inference_with_recompute_kv.py)
 
 

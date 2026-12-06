@@ -16,7 +16,8 @@ Every cached method recomputes floor(ratio * eligible) context tokens, eligible 
 """
 from runner.profiles import PROFILES
 
-METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow')
+METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm')
+TREEKV = ('treekv', 'treekv_noqm')  # treekv_noqm: diagnostic variant without the question mask
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).

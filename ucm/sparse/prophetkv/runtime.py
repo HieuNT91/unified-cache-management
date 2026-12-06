@@ -18,7 +18,7 @@ Every method recomputes floor(ratio * eligible) context tokens; eligible = reuse
 import math
 import time
 import torch
-from .selection import context_importance, select, LayerAlignment, epic_positions, infoflow_attention, INFOFLOW_LAYERS
+from .selection import context_importance, select, LayerAlignment, epic_positions, infoflow_attention, INFOFLOW_LAYERS, TREEKV
 
 S4 = 4  # forced leading tokens of every reused chunk (TreeKV)
 
@@ -157,7 +157,7 @@ def readers(sparse):
     """Probe rows, relative to the fresh suffix: the question (ProphetKV) or everything from the first question
     token to the end of the prompt (TreeKV)."""
     b, q = sparse.request.boundaries, sparse.request.question_positions
-    rows = range(q[0], b[-1]) if sparse.method == 'treekv' else q
+    rows = range(q[0], b[-1]) if sparse.method in TREEKV else q
     return [p - b[-2] for p in rows]
 
 
@@ -179,7 +179,7 @@ def probe(sparse, query_budget=16384):
     positions = torch.arange(b[-2], b[-1], device=device)
     residual = None
     qp = torch.tensor(readers(sparse), device=device)
-    s4 = sparse.method == 'treekv'
+    s4 = sparse.method in TREEKV
     infoflow = sparse.method == 'infoflow'
     if s4:
         # The first S4 tokens of every reused chunk are the sinks every later token of the chunk attends; left stale
@@ -253,7 +253,7 @@ def probe(sparse, query_budget=16384):
     else:
         scores = all_reduce(scores.div_(len(model.layers))) / tp_group().world_size
     extra = {}
-    if sparse.method == 'treekv':
+    if sparse.method in TREEKV:
         eligible, selected, extra = tree_selection(sparse, scores, b)
     else:
         eligible = scores[b[1]:]

@@ -17,7 +17,7 @@ import uuid
 
 from runner.common import (atomic_json, check_environment, file_hash, fingerprint, generate, manifest_entries,
                            retirement, runtime_identity, start_engine)
-from runner.config import CACHED, METHODS, VERSIONS, configurations, engine_config, validate_sample
+from runner.config import CACHED, METHODS, TREEKV, VERSIONS, configurations, engine_config, validate_sample
 from runner.profiles import PROFILES, model_profile
 from runner.reporting import AggregationReporter, OutputAnalyzer, evaluation_metadata, score_answer
 
@@ -153,7 +153,7 @@ def execute_phase(args, selected, configs, reporters, group, cache, devices):
     cached = configs[0]['method'] != 'full'
     cfg = engine_config(args.model, args.profile, cached, tp=args.tp, memory=args.memory, cache_dir=cache,
                         window=args.window, transfer_buffers=args.transfer_buffers,
-                        record_link_strength=any(c['method'] == 'treekv' for c in configs))
+                        record_link_strength=any(c['method'] in TREEKV for c in configs))
     if cached:
         cfg['kv_transfer_config']['kv_connector_extra_config']['temporary_layouts'] = {
             f'prompt-{index}': sample['boundaries'] for index, _, sample in selected}

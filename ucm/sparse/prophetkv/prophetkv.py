@@ -5,11 +5,11 @@ ratio between requests. Selection: runtime.select_positions. Attention of the re
 """
 import torch
 from ucm.sparse.blend.blend import Blend, ReqMeta
-from .selection import RequestState
+from .selection import RequestState, TREEKV
 from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
-METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow')
+METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm')
 
 class ProphetKV(Blend):
     def __init__(self,config,role):
@@ -37,7 +37,12 @@ class ProphetKV(Blend):
 
     @property
     def masks(self):
-        """TreeKV only: question mask + RMASK while the prompt is computed (attention.py)."""
+        """TreeKV only: RMASK (and, for treekv itself, the question mask) while the prompt is computed (attention.py)."""
+        return self.method in TREEKV
+
+    @property
+    def question_mask(self):
+        """treekv_noqm is the diagnostic variant without the question mask: the prompt-suffix rows attend every key."""
         return self.method=='treekv'
 
     def build_sparse_meta(self, scheduler_output, requests, input_batch, attn_metadata):
