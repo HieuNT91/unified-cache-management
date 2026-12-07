@@ -5,11 +5,13 @@ ratio between requests. Selection: runtime.select_positions. Attention of the re
 """
 import torch
 from ucm.sparse.blend.blend import Blend, ReqMeta
-from .selection import RequestState, TREEKV
+from .selection import RequestState
 from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
-METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm')
+METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask')
+MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask')  # RMASK while the prompt is computed
+QUESTION_MASKED = ('treekv', 'prophetkv_mask')
 
 class ProphetKV(Blend):
     def __init__(self,config,role):
@@ -37,13 +39,14 @@ class ProphetKV(Blend):
 
     @property
     def masks(self):
-        """TreeKV only: RMASK (and, for treekv itself, the question mask) while the prompt is computed (attention.py)."""
-        return self.method in TREEKV
+        """RMASK (and, for QUESTION_MASKED, the question mask) while the prompt is computed (attention.py): treekv and
+        the diagnostic variants treekv_noqm and prophetkv_mask; treekv_nomask keeps plain positional attention."""
+        return self.method in MASKED
 
     @property
     def question_mask(self):
-        """treekv_noqm is the diagnostic variant without the question mask: the prompt-suffix rows attend every key."""
-        return self.method=='treekv'
+        """Without it (treekv_noqm) the prompt-suffix rows attend every key."""
+        return self.method in QUESTION_MASKED
 
     def build_sparse_meta(self, scheduler_output, requests, input_batch, attn_metadata):
         self.active=False;self.pending_audit=None;self.layer_index=0

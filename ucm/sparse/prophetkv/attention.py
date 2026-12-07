@@ -5,7 +5,7 @@ replaced, decode keeps the installed backend. Paged K/V gathers and kernel work 
 
 All cached methods: a recomputed row at original position p attends every key at positions <= p (fresh where
 recomputed, stale elsewhere), through the ragged positional FA2 kernel (causal_fa2_kernel).
-TreeKV additionally masks (sparse.masks):
+TreeKV (and the diagnostic prophetkv_mask; not treekv_nomask) additionally masks (sparse.masks):
   question mask  prompt-suffix rows attend only chunk 0, the recomputed positions and the causal suffix;
   RMASK          a recomputed context row attends only chunk 0, the recomputed rows of earlier chunks and the
                  causal prefix of its own chunk.

@@ -27,6 +27,21 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             configurations(percentages=[0])
 
+    def test_variant_masks(self):
+        """treekv is the only shipped TreeKV; the diagnostic variants differ from it in exactly one factor."""
+        from runner.config import TREEKV
+        from ucm.sparse.prophetkv import prophetkv as worker
+        from ucm.sparse.prophetkv.selection import TREEKV as WORKER_TREEKV
+        self.assertEqual(METHODS[1:], worker.METHODS)
+        self.assertEqual(TREEKV, WORKER_TREEKV)
+        expected = dict(prophetkv=(False, False, False), cacheblend=(False, False, False), epic=(False, False, False),
+                        infoflow=(False, False, False), treekv=(True, True, True), treekv_noqm=(True, True, False),
+                        treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True))
+        for method, (tree, masks, question) in expected.items():
+            sparse = NS(method=method)
+            self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
+                              worker.ProphetKV.question_mask.fget(sparse)), (tree, masks, question), method)
+
     def test_engine_config(self):
         full = engine_config('/m', 'qwen3-4b-instruct-2507', cached=False)
         self.assertNotIn('kv_transfer_config', full)

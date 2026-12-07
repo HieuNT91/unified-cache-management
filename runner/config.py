@@ -16,8 +16,11 @@ Every cached method recomputes floor(ratio * eligible) context tokens, eligible 
 """
 from runner.profiles import PROFILES
 
-METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm')
-TREEKV = ('treekv', 'treekv_noqm')  # treekv_noqm: diagnostic variant without the question mask
+METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask',
+           'prophetkv_mask')
+# Tree selection (TreeKV probe + selection). Diagnostic variants: treekv_noqm (no question mask), treekv_nomask (no
+# mask); prophetkv_mask is ProphetKV's selection with TreeKV's RMASK and question mask.
+TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask')
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).
