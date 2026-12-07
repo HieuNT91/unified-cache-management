@@ -31,12 +31,14 @@ def dense_reference(q, k, v, positions):
     return torch.einsum('qhgk,khd->qhgd', scores.softmax(-1), v.float()).reshape_as(q)
 
 
-def suffix_plan(positions, bounds, allowed, soft=False):
+def suffix_plan(positions, bounds, allowed, soft=False, last_free=False):
     """Question-mask plan of one prefill step (identical at every layer): the prompt-suffix rows, their contiguous
     position range and the varlen offsets of the FlashAttention calls; with soft, also the stale context positions
-    (context minus `allowed`). None when the step has no suffix row."""
+    (context minus `allowed`); with last_free, the last prompt row is left out of the mask. None when the step has
+    no masked row."""
     ctx = int(bounds[-2])
-    rows = torch.nonzero(positions >= ctx)[:, 0]
+    masked = (positions >= ctx) & (positions < int(bounds[-1]) - 1) if last_free else positions >= ctx
+    rows = torch.nonzero(masked)[:, 0]
     if len(rows) == 0:
         return None
     a, z = int(positions[rows[0]]), int(positions[rows[-1]]) + 1
@@ -178,8 +180,9 @@ def install(layer, sparse):
             v = v_cache[slots // sparse.block_size, slots % sparse.block_size]
         if sparse.masks:
             rplan, splan = sparse.mask_plans(query.device, len(k))
-            if not sparse.question_mask:
-                # treekv_noqm: every row first gets plain positional attention; RMASK then overwrites the context rows.
+            if not sparse.question_mask or sparse.last_row_free:
+                # treekv_noqm: every row first gets plain positional attention; RMASK then overwrites the context rows
+                # (treekv_qmlast: and the question mask the suffix rows but the last).
                 positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
                                      sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,
                                      sm_scale=impl.scale)

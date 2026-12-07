@@ -74,7 +74,8 @@ def load(table, manifest, final, machines=None):
     order = ['full'] + [f'{m}-{p}' for m in ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm',
                                            'treekv_nomask', 'prophetkv_mask', 'treekv_qread',
                                            'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4',
-                                           'treekv_sqm8', 'treekv_link') for p in range(1, 101)]
+                                           'treekv_sqm8', 'treekv_link',
+                                           'treekv_qmlast') for p in range(1, 101)]
     configs = sorted({n for names in groups for n in names}, key=order.index)
     if len(configs) != sum(len(names) for names in groups):
         raise RuntimeError('A configuration appears in two shard groups')

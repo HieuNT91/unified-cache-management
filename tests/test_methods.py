@@ -39,7 +39,8 @@ class RegistryTests(unittest.TestCase):
                         treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True),
                         treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
                         treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
-                        treekv_sqm8=(True, True, True), treekv_link=(True, True, True))
+                        treekv_sqm8=(True, True, True), treekv_link=(True, True, True),
+                        treekv_qmlast=(True, True, True))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
@@ -129,7 +130,8 @@ class TreeBudgetTests(unittest.TestCase):
         scores = torch.rand(256)
         with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
             base = runtime.tree_selection(self.sparse(.25, b), scores, b)
-            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_sqm4', 'treekv_link'):  # same selection as treekv
+            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_sqm4', 'treekv_link',
+                           'treekv_qmlast'):  # same selection as treekv
                 self.assertEqual(runtime.tree_selection(self.sparse(.25, b, method), scores, b)[1].tolist(),
                                  base[1].tolist())
             self.assertNotIn('link_strength', base[2])
@@ -352,3 +354,13 @@ class SoftQuestionMaskTests(unittest.TestCase):
         s = s.masked_fill(torch.arange(len(self.k))[None, :] > self.positions[:, None], float('-inf'))
         plain = torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
         torch.testing.assert_close(self.run_mask(0.), plain, atol=1e-5, rtol=1e-5)
+
+    def test_last_row_free(self):
+        """treekv_qmlast: every suffix row but the last is masked; the last row keeps the plain attention in out."""
+        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
+        plan = suffix_plan(self.positions, self.bounds, self.allowed, last_free=True)
+        self.assertEqual(plan['rows'].tolist(), list(range(self.nq - 1)))
+        out = torch.full((self.nq, *self.query.shape[1:]), 7.)
+        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out)
+        torch.testing.assert_close(out[:-1], self.reference(None)[:-1], atol=1e-5, rtol=1e-5)
+        self.assertTrue(bool((out[-1] == 7.).all()))

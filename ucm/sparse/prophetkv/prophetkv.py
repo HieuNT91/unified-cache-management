@@ -10,10 +10,11 @@ from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
 METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask',
-           'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4', 'treekv_sqm8', 'treekv_link')
+           'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4', 'treekv_sqm8', 'treekv_link',
+           'treekv_qmlast')
 SOFT_QUESTION = {'treekv_sqm2': 2.0, 'treekv_sqm4': 4.0, 'treekv_sqm8': 8.0}  # stale-key logit penalty (nats)
-MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask', 'treekv_link') + tuple(SOFT_QUESTION)  # RMASK while the prompt is computed
-QUESTION_MASKED = ('treekv', 'prophetkv_mask', 'treekv_link') + tuple(SOFT_QUESTION)
+MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask', 'treekv_link', 'treekv_qmlast') + tuple(SOFT_QUESTION)  # RMASK while the prompt is computed
+QUESTION_MASKED = ('treekv', 'prophetkv_mask', 'treekv_link', 'treekv_qmlast') + tuple(SOFT_QUESTION)
 
 class ProphetKV(Blend):
     def __init__(self,config,role):
@@ -49,6 +50,12 @@ class ProphetKV(Blend):
     def question_mask(self):
         """Without it (treekv_noqm) the prompt-suffix rows attend every key."""
         return self.method in QUESTION_MASKED
+
+    @property
+    def last_row_free(self):
+        """treekv_qmlast: the question mask covers every prompt-suffix row but the last one, the row that produces
+        the first answer token, which attends every key (plain positional attention)."""
+        return self.method == 'treekv_qmlast'
 
     @property
     def question_penalty(self):
@@ -165,7 +172,7 @@ class ProphetKV(Blend):
             b=self.request.boundaries
             self._mask_plans=(key,(rmask_plan(self.fusion_positions,b,self.coverage_selected,kv_rows),
                                    suffix_plan(self.fusion_positions,b,self.mask_allowed(device),
-                                               self.question_penalty is not None)))
+                                               self.question_penalty is not None, self.last_row_free)))
         return self._mask_plans[1]
 
     def record_layer(self,name,positions):
