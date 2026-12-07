@@ -39,7 +39,7 @@ class RegistryTests(unittest.TestCase):
                         treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True),
                         treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
                         treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
-                        treekv_sqm8=(True, True, True))
+                        treekv_sqm8=(True, True, True), treekv_link=(True, True, True))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
@@ -129,9 +129,13 @@ class TreeBudgetTests(unittest.TestCase):
         scores = torch.rand(256)
         with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
             base = runtime.tree_selection(self.sparse(.25, b), scores, b)
-            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread'):  # same selection as treekv
+            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_sqm4', 'treekv_link'):  # same selection as treekv
                 self.assertEqual(runtime.tree_selection(self.sparse(.25, b, method), scores, b)[1].tolist(),
                                  base[1].tolist())
+            self.assertNotIn('link_strength', base[2])
+            link = runtime.tree_selection(self.sparse(.25, b, 'treekv_link'), scores, b)[2]['link_strength']
+            self.assertEqual(len(link), 192)
+            self.assertEqual([i for i, x in enumerate(link) if x is None], [0, 64, 128])
             _, selected, extra = runtime.tree_selection(self.sparse(.25, b, 'treekv_nos4'), scores, b)
             self.assertEqual(extra['forced'], [])
             self.assertEqual(len(selected), 48)

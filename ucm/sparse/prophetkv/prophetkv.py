@@ -10,10 +10,10 @@ from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
 METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask',
-           'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4', 'treekv_sqm8')
+           'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4', 'treekv_sqm8', 'treekv_link')
 SOFT_QUESTION = {'treekv_sqm2': 2.0, 'treekv_sqm4': 4.0, 'treekv_sqm8': 8.0}  # stale-key logit penalty (nats)
-MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask') + tuple(SOFT_QUESTION)  # RMASK while the prompt is computed
-QUESTION_MASKED = ('treekv', 'prophetkv_mask') + tuple(SOFT_QUESTION)
+MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask', 'treekv_link') + tuple(SOFT_QUESTION)  # RMASK while the prompt is computed
+QUESTION_MASKED = ('treekv', 'prophetkv_mask', 'treekv_link') + tuple(SOFT_QUESTION)
 
 class ProphetKV(Blend):
     def __init__(self,config,role):

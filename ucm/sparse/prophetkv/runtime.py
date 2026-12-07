@@ -151,7 +151,10 @@ def tree_selection(sparse, scores, b):
             break
         chosen.add(int(p))
     selected = torch.tensor(sorted(chosen), device=scores.device, dtype=torch.long)
-    return eligible, broadcast(selected), dict(budget=count, forced=forced, tree_seconds=time.perf_counter() - t0)
+    extra = dict(budget=count, forced=forced, tree_seconds=time.perf_counter() - t0)
+    if sparse.method == 'treekv_link':  # chunk starts (-inf gaps) as None
+        extra['link_strength'] = [None if np.isinf(x) else round(float(x), 5) for x in s]
+    return eligible, broadcast(selected), extra
 
 
 def readers(sparse):
