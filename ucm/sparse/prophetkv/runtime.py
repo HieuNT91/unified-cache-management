@@ -200,6 +200,9 @@ def probe(sparse, query_budget=16384):
     if by_row:  # diagnostic: the same probe attention per reader row and per KV-head group (means over layers)
         row_scores = torch.zeros(len(qp), b[-2], device=device, dtype=torch.float32)
         group_scores = None
+    contrast = sparse.method == 'treekv_qc'
+    if contrast:  # attention of the first reader row, which has not read the question's content yet
+        null_scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
     blocks = sparse.attn_metadata.block_table[0].long()
     cp = torch.arange(b[-2], device=device)
     slots = blocks[cp // sparse.block_size] * sparse.block_size + cp % sparse.block_size
@@ -240,6 +243,8 @@ def probe(sparse, query_budget=16384):
                 layer_scores.add_(context_importance(q[rows], ck), alpha=len(rows) / len(qp))
             scores.add_(layer_scores)
             del layer_scores
+            if contrast:
+                null_scores.add_(context_importance(q[qp[:1]], ck))
             if by_row:
                 for j in range(len(qp)):
                     row_scores[j].add_(context_importance(q[qp[j:j + 1]], ck))
@@ -269,6 +274,10 @@ def probe(sparse, query_budget=16384):
         scores.div_(len(INFOFLOW_LAYERS))
     else:
         scores = all_reduce(scores.div_(len(model.layers))) / tp_group().world_size
+        if contrast:  # query-specific part of the probe: what the question's reading adds over the null reader
+            null_scores = all_reduce(null_scores.div_(len(model.layers))) / tp_group().world_size
+            scores = (scores - null_scores).clamp_(min=0)
+            del null_scores
     extra = {}
     if sparse.method in TREEKV:
         eligible, selected, extra = tree_selection(sparse, scores, b)
