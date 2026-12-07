@@ -18,15 +18,17 @@ from runner.profiles import PROFILES
 
 METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask',
            'prophetkv_mask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4',
-           'treekv_sqm8', 'treekv_link', 'treekv_qmlast')
+           'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat')
 # Tree selection (TreeKV probe + selection). Diagnostic variants: treekv_noqm (no question mask), treekv_nomask (no
 # mask); prophetkv_mask is ProphetKV's selection with TreeKV's RMASK and question mask; treekv_qread / treekv_nos4 /
 # treekv_topk change one part of treekv_nomask's selection (ucm/sparse/prophetkv/selection.py); treekv_sqm{2,4,8} is
 # treekv with a soft question mask (stale keys visible to the suffix rows at a logit penalty); treekv_link is treekv
 # whose selection diagnostics also carry the link strength (offline ranking studies); treekv_qmlast is treekv whose
-# question mask spares the last prompt row (the row that produces the first answer token).
+# question mask spares the last prompt row (the row that produces the first answer token); treekv_qmstat is treekv
+# that also records, per layer and head, the log attention mass the masked suffix rows would give the hidden stale
+# keys relative to the visible context keys (lse_stale - lse_allowed).
 TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2',
-          'treekv_sqm4', 'treekv_sqm8', 'treekv_link', 'treekv_qmlast')
+          'treekv_sqm4', 'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat')
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).

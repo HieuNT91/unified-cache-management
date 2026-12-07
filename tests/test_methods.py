@@ -40,7 +40,7 @@ class RegistryTests(unittest.TestCase):
                         treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
                         treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
                         treekv_sqm8=(True, True, True), treekv_link=(True, True, True),
-                        treekv_qmlast=(True, True, True))
+                        treekv_qmlast=(True, True, True), treekv_qmstat=(True, True, True))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
@@ -364,3 +364,19 @@ class SoftQuestionMaskTests(unittest.TestCase):
         masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out)
         torch.testing.assert_close(out[:-1], self.reference(None)[:-1], atol=1e-5, rtol=1e-5)
         self.assertTrue(bool((out[-1] == 7.).all()))
+
+    def test_question_mass_record(self):
+        """treekv_qmstat: the hard-mask output is unchanged; the record is lse_stale - lse_allowed per head."""
+        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
+        plan = suffix_plan(self.positions, self.bounds, self.allowed, soft=True)
+        got = []
+        out = torch.zeros(self.nq, *self.query.shape[1:])
+        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out, None, got.append)
+        torch.testing.assert_close(out, self.run_mask(None), atol=0, rtol=0)
+        q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
+        s = torch.einsum('qhd,khd->qhk', q, self.k.repeat_interleave(g, 1)[:self.ctx]) * self.scale
+        stale = torch.ones(self.ctx, dtype=torch.bool); stale[self.allowed] = False
+        d = torch.logsumexp(s[..., stale], -1) - torch.logsumexp(s[..., ~stale], -1)
+        self.assertEqual(len(got), 1)
+        torch.testing.assert_close(torch.tensor(got[0]['last_row']), d[-1], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(got[0]['mean_rows']), d.mean(0), atol=1e-4, rtol=1e-4)
