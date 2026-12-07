@@ -31,9 +31,10 @@ def dense_reference(q, k, v, positions):
     return torch.einsum('qhgk,khd->qhgd', scores.softmax(-1), v.float()).reshape_as(q)
 
 
-def suffix_plan(positions, bounds, allowed):
+def suffix_plan(positions, bounds, allowed, soft=False):
     """Question-mask plan of one prefill step (identical at every layer): the prompt-suffix rows, their contiguous
-    position range and the varlen offsets of the two FlashAttention calls. None when the step has no suffix row."""
+    position range and the varlen offsets of the FlashAttention calls; with soft, also the stale context positions
+    (context minus `allowed`). None when the step has no suffix row."""
     ctx = int(bounds[-2])
     rows = torch.nonzero(positions >= ctx)[:, 0]
     if len(rows) == 0:
@@ -43,14 +44,22 @@ def suffix_plan(positions, bounds, allowed):
         raise RuntimeError('Masked suffix rows must be contiguous')
     dev = positions.device
     i32 = lambda x: torch.tensor(x, device=dev, dtype=torch.int32)
-    return dict(rows=rows, ctx=ctx, z=z, allowed=allowed, cq=i32([0, len(rows)]), ckA=i32([0, len(allowed)]),
-                ckB=i32([0, z - ctx]))
+    plan = dict(rows=rows, ctx=ctx, z=z, allowed=allowed, cq=i32([0, len(rows)]), ckA=i32([0, len(allowed)]),
+                ckB=i32([0, z - ctx]), stale=None)
+    if soft:
+        keep = torch.ones(ctx, dtype=torch.bool, device=dev); keep[allowed.to(dev)] = False
+        stale = torch.nonzero(keep)[:, 0]
+        if len(stale):
+            plan.update(stale=stale, ckC=i32([0, len(stale)]))
+    return plan
 
 
-def masked_suffix_attention(query, k, v, plan, scale, out):
+def masked_suffix_attention(query, k, v, plan, scale, out, penalty=None):
     """Question mask: prompt-suffix rows (positions >= ctx) attend only the context keys in `allowed` (chunk 0 and
     the recomputed positions) and the causal suffix; reused stale keys are hidden. Rows < ctx keep the output already
-    in `out`. Two varlen FlashAttention calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions."""
+    in `out`. Two varlen FlashAttention calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions.
+    Soft mask (penalty in nats, treekv_sqm*): the stale keys stay visible with every logit lowered by `penalty`, a third
+    call whose log-sum-exp is shifted by -penalty before the merge."""
     from vllm.vllm_flash_attn import flash_attn_varlen_func
     if plan is None:
         return
@@ -63,8 +72,15 @@ def masked_suffix_attention(query, k, v, plan, scale, out):
     oA, lA = run(k[allowed], v[allowed], plan['ckA'], False)
     oB, lB = run(k[ctx:z], v[ctx:z], plan['ckB'], True)
     lA = lA.transpose(0, 1)[..., None].float(); lB = lB.transpose(0, 1)[..., None].float()
-    m = torch.maximum(lA, lB); wA = (lA - m).exp(); wB = (lB - m).exp()
-    merged = ((oA.float() * wA + oB.float() * wB) / (wA + wB)).to(out.dtype)
+    if penalty is None or plan['stale'] is None:
+        m = torch.maximum(lA, lB); wA = (lA - m).exp(); wB = (lB - m).exp()
+        merged = ((oA.float() * wA + oB.float() * wB) / (wA + wB)).to(out.dtype)
+    else:
+        stale = plan['stale']
+        oC, lC = run(k[stale], v[stale], plan['ckC'], False)
+        lC = lC.transpose(0, 1)[..., None].float() - penalty
+        m = torch.maximum(torch.maximum(lA, lB), lC); wA = (lA - m).exp(); wB = (lB - m).exp(); wC = (lC - m).exp()
+        merged = ((oA.float() * wA + oB.float() * wB + oC.float() * wC) / (wA + wB + wC)).to(out.dtype)
     out.view(len(query), *q.shape[1:])[rows] = merged
 
 
@@ -169,7 +185,7 @@ def install(layer, sparse):
                                      sm_scale=impl.scale)
             rmask_attention(query, k, v, rplan, impl.scale, output)
             if sparse.question_mask:
-                masked_suffix_attention(query, k, v, splan, impl.scale, output)
+                masked_suffix_attention(query, k, v, splan, impl.scale, output, sparse.question_penalty)
         elif not contiguous:
             positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
                                  sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,

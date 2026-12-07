@@ -177,7 +177,8 @@ def select(scores,prefix,ratio):
 # (RMASK, no question mask) and treekv_nomask (no mask at all); and three unmasked variants that each change ONE part
 # of treekv_nomask's selection: treekv_qread (probe readers = the question rows only, as ProphetKV), treekv_nos4 (no
 # S4 chunk sinks in the probe and none forced), treekv_topk (stable top-k of the probe scores instead of tree_need).
-TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk')
+TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2',
+          'treekv_sqm4', 'treekv_sqm8')
 INFOFLOW_LAYERS = (22, 23, 24, 25)  # InfoFlow KV default for Qwen and Llama (scripts/inference_with_recompute_kv.py)
 
 

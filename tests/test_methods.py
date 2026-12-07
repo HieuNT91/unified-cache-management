@@ -38,11 +38,14 @@ class RegistryTests(unittest.TestCase):
                         infoflow=(False, False, False), treekv=(True, True, True), treekv_noqm=(True, True, False),
                         treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True),
                         treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
-                        treekv_topk=(True, False, False))
+                        treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
+                        treekv_sqm8=(True, True, True))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
                               worker.ProphetKV.question_mask.fget(sparse)), (tree, masks, question), method)
+            penalty = worker.ProphetKV.question_penalty.fget(sparse)
+            self.assertEqual(penalty, float(method[-1]) if method.startswith('treekv_sqm') else None, method)
 
     def test_engine_config(self):
         full = engine_config('/m', 'qwen3-4b-instruct-2507', cached=False)
@@ -280,3 +283,68 @@ class LinkStrengthTilingTests(unittest.TestCase):
         full = F3Recorder(tuple(range(T)), D, 8); full.add_layer(0, q, k)
         tiled = F3Recorder(tuple(range(T)), D, 8); tiled.ROWS = 64; tiled.add_layer(0, q, k)
         torch.testing.assert_close(tiled.acc, full.acc, rtol=1e-5, atol=1e-6)
+
+
+def _cpu_varlen(q, k, v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, cu_seqlens_k, softmax_scale, causal,
+                return_softmax_lse):
+    """CPU stand-in for flash_attn_varlen_func with one sequence: GQA, bottom-right causal; returns (out, lse[H, Nq])."""
+    g = q.shape[1] // k.shape[1]
+    kk, vv = k.float().repeat_interleave(g, 1), v.float().repeat_interleave(g, 1)
+    s = torch.einsum('qhd,khd->hqk', q.float(), kk) * softmax_scale
+    if causal:
+        nq, nk = len(q), len(k)
+        s = s.masked_fill(torch.arange(nk)[None, :] > torch.arange(nq)[:, None] + nk - nq, float('-inf'))
+    lse = torch.logsumexp(s, -1)
+    return torch.einsum('hqk,khd->qhd', (s - lse[..., None]).exp(), vv), lse
+
+
+class SoftQuestionMaskTests(unittest.TestCase):
+    """attention.masked_suffix_attention against a dense reference: hard mask = allowed context + causal suffix;
+    soft mask (treekv_sqm*) = every context key, the stale ones with logits lowered by the penalty."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.ctx, self.nq, H, Hkv, D = 64, 5, 4, 2, 8
+        n = self.ctx + self.nq
+        self.query, self.k, self.v = torch.randn(n, H, D), torch.randn(n, Hkv, D), torch.randn(n, Hkv, D)
+        self.positions = torch.arange(self.ctx, n)  # the step computes the prompt suffix
+        self.bounds = [0, 16, 40, self.ctx, n]
+        self.allowed = torch.cat((torch.arange(16), torch.tensor([20, 21, 33, 50, 51, 52])))
+        self.scale = D ** -.5
+        import sys
+        self.mods = patch.dict(sys.modules, {'vllm': types.ModuleType('vllm'),
+                                             'vllm.vllm_flash_attn': NS(flash_attn_varlen_func=_cpu_varlen)})
+        self.mods.start()
+
+    def tearDown(self):
+        self.mods.stop()
+
+    def reference(self, penalty):
+        q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
+        s = torch.einsum('qhd,khd->hqk', q, self.k.repeat_interleave(g, 1)) * self.scale
+        bias = torch.zeros(len(self.k))
+        stale = torch.ones(self.ctx, dtype=torch.bool); stale[self.allowed] = False
+        bias[:self.ctx][stale] = float('-inf') if penalty is None else -penalty
+        causal = torch.arange(len(self.k))[None, :] > self.positions[:, None]
+        s = (s + bias).masked_fill(causal, float('-inf'))
+        return torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
+
+    def run_mask(self, penalty):
+        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
+        plan = suffix_plan(self.positions, self.bounds, self.allowed, soft=penalty is not None)
+        out = torch.zeros(self.nq, *self.query.shape[1:])
+        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out, penalty)
+        return out
+
+    def test_hard_and_soft_match_reference(self):
+        for penalty in (None, 0., 2., 4., 8.):
+            torch.testing.assert_close(self.run_mask(penalty), self.reference(penalty), atol=1e-5, rtol=1e-5,
+                                       msg=str(penalty))
+
+    def test_soft_limits(self):
+        torch.testing.assert_close(self.run_mask(60.), self.run_mask(None), atol=1e-5, rtol=1e-5)
+        q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
+        s = torch.einsum('qhd,khd->hqk', q, self.k.repeat_interleave(g, 1)) * self.scale
+        s = s.masked_fill(torch.arange(len(self.k))[None, :] > self.positions[:, None], float('-inf'))
+        plain = torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
+        torch.testing.assert_close(self.run_mask(0.), plain, atol=1e-5, rtol=1e-5)
