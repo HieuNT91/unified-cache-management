@@ -9,7 +9,8 @@ from .selection import RequestState
 from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
-METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask')
+METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask',
+           'treekv_qread', 'treekv_nos4', 'treekv_topk')
 MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask')  # RMASK while the prompt is computed
 QUESTION_MASKED = ('treekv', 'prophetkv_mask')
 

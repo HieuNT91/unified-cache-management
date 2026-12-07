@@ -173,9 +173,11 @@ def select(scores,prefix,ratio):
     return (torch.argsort(scores,descending=True,stable=True)[:count]+prefix).sort().values
 
 
-# Methods with TreeKV's probe (S4, reader rows) and tree selection: treekv and two diagnostic variants, treekv_noqm
-# (RMASK, no question mask) and treekv_nomask (no mask at all).
-TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask')
+# Methods with TreeKV's probe (S4, reader rows) and tree selection: treekv and diagnostic variants, treekv_noqm
+# (RMASK, no question mask) and treekv_nomask (no mask at all); and three unmasked variants that each change ONE part
+# of treekv_nomask's selection: treekv_qread (probe readers = the question rows only, as ProphetKV), treekv_nos4 (no
+# S4 chunk sinks in the probe and none forced), treekv_topk (stable top-k of the probe scores instead of tree_need).
+TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk')
 INFOFLOW_LAYERS = (22, 23, 24, 25)  # InfoFlow KV default for Qwen and Llama (scripts/inference_with_recompute_kv.py)
 
 

@@ -140,12 +140,13 @@ def tree_selection(sparse, scores, b):
         s[a - b[1]:z - b[1]] = store[key]; s[a - b[1]] = -np.inf
     u = eligible.double().cpu().numpy(); u = u / max(u.sum(), 1e-30)
     need = tree_need(s, u)
-    forced = forced_positions(b)
+    forced = [] if sparse.method == 'treekv_nos4' else forced_positions(b)
     count = math.floor(len(eligible) * sparse.ratio)
     if count < len(forced):
         raise ValueError(f'Budget {count} is below the {len(forced)} forced chunk-start tokens; raise the ratio')
     chosen = set(forced)
-    for p in np.argsort(-need, kind='stable') + b[1]:
+    rank = u if sparse.method == 'treekv_topk' else need
+    for p in np.argsort(-rank, kind='stable') + b[1]:
         if len(chosen) >= count:
             break
         chosen.add(int(p))
@@ -157,7 +158,7 @@ def readers(sparse):
     """Probe rows, relative to the fresh suffix: the question (ProphetKV) or everything from the first question
     token to the end of the prompt (TreeKV)."""
     b, q = sparse.request.boundaries, sparse.request.question_positions
-    rows = range(q[0], b[-1]) if sparse.method in TREEKV else q
+    rows = range(q[0], b[-1]) if sparse.method in TREEKV and sparse.method != 'treekv_qread' else q
     return [p - b[-2] for p in rows]
 
 
@@ -179,7 +180,7 @@ def probe(sparse, query_budget=16384):
     positions = torch.arange(b[-2], b[-1], device=device)
     residual = None
     qp = torch.tensor(readers(sparse), device=device)
-    s4 = sparse.method in TREEKV
+    s4 = sparse.method in TREEKV and sparse.method != 'treekv_nos4'
     infoflow = sparse.method == 'infoflow'
     if s4:
         # The first S4 tokens of every reused chunk are the sinks every later token of the chunk attends; left stale

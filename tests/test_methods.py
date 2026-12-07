@@ -36,7 +36,9 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(TREEKV, WORKER_TREEKV)
         expected = dict(prophetkv=(False, False, False), cacheblend=(False, False, False), epic=(False, False, False),
                         infoflow=(False, False, False), treekv=(True, True, True), treekv_noqm=(True, True, False),
-                        treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True))
+                        treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True),
+                        treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
+                        treekv_topk=(True, False, False))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
