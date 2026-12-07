@@ -41,13 +41,15 @@ class RegistryTests(unittest.TestCase):
                         treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
                         treekv_sqm8=(True, True, True), treekv_link=(True, True, True),
                         treekv_qmlast=(True, True, True), treekv_qmstat=(True, True, True),
-                        treekv_rows=(True, True, True), treekv_qc=(True, True, True))
+                        treekv_rows=(True, True, True), treekv_qc=(True, True, True),
+                        treekv_qcl=(True, True, True))
         for method, (tree, masks, question) in expected.items():
             sparse = NS(method=method)
             self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
                               worker.ProphetKV.question_mask.fget(sparse)), (tree, masks, question), method)
             penalty = worker.ProphetKV.question_penalty.fget(sparse)
             self.assertEqual(penalty, float(method[-1]) if method.startswith('treekv_sqm') else None, method)
+            self.assertEqual(worker.ProphetKV.last_row_free.fget(sparse), method in ('treekv_qmlast', 'treekv_qcl'), method)
 
     def test_engine_config(self):
         full = engine_config('/m', 'qwen3-4b-instruct-2507', cached=False)
@@ -132,7 +134,7 @@ class TreeBudgetTests(unittest.TestCase):
         with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
             base = runtime.tree_selection(self.sparse(.25, b), scores, b)
             for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_sqm4', 'treekv_link',
-                           'treekv_qmlast', 'treekv_rows', 'treekv_qc'):  # same selection as treekv
+                           'treekv_qmlast', 'treekv_rows', 'treekv_qc', 'treekv_qcl'):  # same selection as treekv
                 self.assertEqual(runtime.tree_selection(self.sparse(.25, b, method), scores, b)[1].tolist(),
                                  base[1].tolist())
             self.assertNotIn('link_strength', base[2])

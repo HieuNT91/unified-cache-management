@@ -18,7 +18,7 @@ from runner.profiles import PROFILES
 
 METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask',
            'prophetkv_mask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4',
-           'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc')
+           'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl')
 # Tree selection (TreeKV probe + selection). Diagnostic variants: treekv_noqm (no question mask), treekv_nomask (no
 # mask); prophetkv_mask is ProphetKV's selection with TreeKV's RMASK and question mask; treekv_qread / treekv_nos4 /
 # treekv_topk change one part of treekv_nomask's selection (ucm/sparse/prophetkv/selection.py); treekv_sqm{2,4,8} is
@@ -28,9 +28,10 @@ METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'tre
 # that also records, per layer and head, the log attention mass the masked suffix rows would give the hidden stale
 # keys relative to the visible context keys (lse_stale - lse_allowed); treekv_rows is treekv_link that also records
 # the probe scores per reader row and per KV-head group (query-specific vs query-independent attention); treekv_qc is
-# treekv whose probe score is contrasted against the first reader row (max(mean over rows - row q[0], 0)).
+# treekv whose probe score is contrasted against the first reader row (max(mean over rows - row q[0], 0)); treekv_qcl
+# is treekv_qc with treekv_qmlast's question mask (last prompt row free).
 TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2',
-          'treekv_sqm4', 'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc')
+          'treekv_sqm4', 'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl')
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).

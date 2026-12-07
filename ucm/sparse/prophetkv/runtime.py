@@ -200,7 +200,7 @@ def probe(sparse, query_budget=16384):
     if by_row:  # diagnostic: the same probe attention per reader row and per KV-head group (means over layers)
         row_scores = torch.zeros(len(qp), b[-2], device=device, dtype=torch.float32)
         group_scores = None
-    contrast = sparse.method == 'treekv_qc'
+    contrast = sparse.method in ('treekv_qc', 'treekv_qcl')
     if contrast:  # attention of the first reader row, which has not read the question's content yet
         null_scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
     blocks = sparse.attn_metadata.block_table[0].long()
