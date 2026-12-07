@@ -152,7 +152,7 @@ def tree_selection(sparse, scores, b):
         chosen.add(int(p))
     selected = torch.tensor(sorted(chosen), device=scores.device, dtype=torch.long)
     extra = dict(budget=count, forced=forced, tree_seconds=time.perf_counter() - t0)
-    if sparse.method == 'treekv_link':  # chunk starts (-inf gaps) as None
+    if sparse.method in ('treekv_link', 'treekv_rows'):  # chunk starts (-inf gaps) as None
         extra['link_strength'] = [None if np.isinf(x) else round(float(x), 5) for x in s]
     return eligible, broadcast(selected), extra
 
@@ -196,6 +196,10 @@ def probe(sparse, query_budget=16384):
         r4 = None
         z4 = torch.zeros(1, device=device, dtype=torch.int32)
     scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
+    by_row = sparse.method == 'treekv_rows'
+    if by_row:  # diagnostic: the same probe attention per reader row and per KV-head group (means over layers)
+        row_scores = torch.zeros(len(qp), b[-2], device=device, dtype=torch.float32)
+        group_scores = None
     blocks = sparse.attn_metadata.block_table[0].long()
     cp = torch.arange(b[-2], device=device)
     slots = blocks[cp // sparse.block_size] * sparse.block_size + cp % sparse.block_size
@@ -236,6 +240,15 @@ def probe(sparse, query_budget=16384):
                 layer_scores.add_(context_importance(q[rows], ck), alpha=len(rows) / len(qp))
             scores.add_(layer_scores)
             del layer_scores
+            if by_row:
+                for j in range(len(qp)):
+                    row_scores[j].add_(context_importance(q[qp[j:j + 1]], ck))
+                g = q.shape[1] // ck.shape[1]
+                if group_scores is None:
+                    group_scores = torch.zeros(ck.shape[1], b[-2], device=device, dtype=torch.float32)
+                for h in range(ck.shape[1]):
+                    group_scores[h].add_(context_importance(q[qp][:, h * g:(h + 1) * g].contiguous(),
+                                                            ck[:, h:h + 1].contiguous()))
         full_k = torch.cat((ck, k)); full_v = torch.cat((cv, v))
         next_hidden, next_residual = [], []
         for a in range(0, n_suffix, query_budget):
@@ -259,6 +272,15 @@ def probe(sparse, query_budget=16384):
     extra = {}
     if sparse.method in TREEKV:
         eligible, selected, extra = tree_selection(sparse, scores, b)
+        if by_row:  # top 2*budget eligible tokens by score; values are layer means (one TP rank's KV groups)
+            row_scores = all_reduce(row_scores.div_(len(model.layers))) / tp_group().world_size
+            group_scores.div_(len(model.layers))
+            top = torch.argsort(eligible, descending=True, stable=True)[:2 * extra['budget']]
+            extra['row_index'] = top.tolist()
+            extra['row_positions'] = [b[-2] + p for p in qp.tolist()]
+            extra['row_scores'] = [[float(f'{x:.4g}') for x in r] for r in row_scores[:, b[1]:][:, top].tolist()]
+            extra['group_scores'] = [[float(f'{x:.4g}') for x in r] for r in group_scores[:, b[1]:][:, top].tolist()]
+            del row_scores, group_scores
     else:
         eligible = scores[b[1]:]
         selected = broadcast(select(eligible, b[1], sparse.ratio))
