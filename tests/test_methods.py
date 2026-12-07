@@ -115,10 +115,27 @@ class ProfileTests(unittest.TestCase):
 
 
 class TreeBudgetTests(unittest.TestCase):
-    def sparse(self, ratio, b):
+    def sparse(self, ratio, b, method='treekv'):
         tokens = list(range(b[-1]))
         store = {hash(tuple(tokens[a:z])): np.random.default_rng(a).random(z - a) for a, z in zip(b[1:-2], b[2:-1])}
-        return NS(ratio=ratio, link_store=store, prompt_token_ids=tokens)
+        return NS(method=method, ratio=ratio, link_store=store, prompt_token_ids=tokens)
+
+    def test_selection_variants(self):
+        from ucm.sparse.prophetkv import runtime
+        b = (0, 64, 128, 192, 256, 512)
+        scores = torch.rand(256)
+        with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
+            base = runtime.tree_selection(self.sparse(.25, b), scores, b)
+            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread'):  # same selection as treekv
+                self.assertEqual(runtime.tree_selection(self.sparse(.25, b, method), scores, b)[1].tolist(),
+                                 base[1].tolist())
+            _, selected, extra = runtime.tree_selection(self.sparse(.25, b, 'treekv_nos4'), scores, b)
+            self.assertEqual(extra['forced'], [])
+            self.assertEqual(len(selected), 48)
+            _, selected, extra = runtime.tree_selection(self.sparse(.25, b, 'treekv_topk'), scores, b)
+            rest = [p for p in (torch.argsort(scores[64:], descending=True, stable=True) + 64).tolist()
+                    if p not in extra['forced']][:48 - len(extra['forced'])]
+            self.assertEqual(selected.tolist(), sorted(extra['forced'] + rest))
 
     def test_forced_tokens_are_inside_the_budget(self):
         from ucm.sparse.prophetkv import runtime
