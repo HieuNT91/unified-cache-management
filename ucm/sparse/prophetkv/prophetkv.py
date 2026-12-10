@@ -9,12 +9,8 @@ from .selection import RequestState
 from .prefill import PrefillProgress, prefill_step
 from .runtime import select_positions
 
-METHODS = ('prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask', 'prophetkv_mask',
-           'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4', 'treekv_sqm8', 'treekv_link',
-           'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl')
-SOFT_QUESTION = {'treekv_sqm2': 2.0, 'treekv_sqm4': 4.0, 'treekv_sqm8': 8.0}  # stale-key logit penalty (nats)
-MASKED = ('treekv', 'treekv_noqm', 'prophetkv_mask', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl') + tuple(SOFT_QUESTION)  # RMASK while the prompt is computed
-QUESTION_MASKED = ('treekv', 'prophetkv_mask', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl') + tuple(SOFT_QUESTION)
+METHODS = ('prophetkv', 'cacheblend', 'treekv', 'treekv_qc', 'epic', 'infoflow')
+MASKED = ('treekv', 'treekv_qc')  # RMASK and question mask while the prompt is computed (attention.py)
 
 class ProphetKV(Blend):
     def __init__(self,config,role):
@@ -42,26 +38,8 @@ class ProphetKV(Blend):
 
     @property
     def masks(self):
-        """RMASK (and, for QUESTION_MASKED, the question mask) while the prompt is computed (attention.py): treekv and
-        the diagnostic variants treekv_noqm and prophetkv_mask; treekv_nomask keeps plain positional attention."""
+        """RMASK and the question mask while the prompt is computed (attention.py): treekv and treekv_qc."""
         return self.method in MASKED
-
-    @property
-    def question_mask(self):
-        """Without it (treekv_noqm) the prompt-suffix rows attend every key."""
-        return self.method in QUESTION_MASKED
-
-    @property
-    def last_row_free(self):
-        """treekv_qmlast: the question mask covers every prompt-suffix row but the last one, the row that produces
-        the first answer token, which attends every key (plain positional attention)."""
-        return self.method in ('treekv_qmlast', 'treekv_qcl')
-
-    @property
-    def question_penalty(self):
-        """Soft question mask (treekv_sqm*): the stale context keys stay visible to the prompt-suffix rows with their
-        logits lowered by this many nats; None for the hard mask (stale keys hidden)."""
-        return SOFT_QUESTION.get(self.method)
 
     def build_sparse_meta(self, scheduler_output, requests, input_batch, attn_metadata):
         self.active=False;self.pending_audit=None;self.layer_index=0
@@ -171,9 +149,7 @@ class ProphetKV(Blend):
         if getattr(self,'_mask_plans',None) is None or self._mask_plans[0]!=key:
             b=self.request.boundaries
             self._mask_plans=(key,(rmask_plan(self.fusion_positions,b,self.coverage_selected,kv_rows),
-                                   suffix_plan(self.fusion_positions,b,self.mask_allowed(device),
-                                               self.question_penalty is not None or self.method=='treekv_qmstat',
-                                               self.last_row_free)))
+                                   suffix_plan(self.fusion_positions,b,self.mask_allowed(device))))
         return self._mask_plans[1]
 
     def record_layer(self,name,positions):

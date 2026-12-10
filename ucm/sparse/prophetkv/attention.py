@@ -5,7 +5,7 @@ replaced, decode keeps the installed backend. Paged K/V gathers and kernel work 
 
 All cached methods: a recomputed row at original position p attends every key at positions <= p (fresh where
 recomputed, stale elsewhere), through the ragged positional FA2 kernel (causal_fa2_kernel).
-TreeKV (and the diagnostic prophetkv_mask; not treekv_nomask) additionally masks (sparse.masks):
+TreeKV (treekv, treekv_qc) additionally masks (sparse.masks):
   question mask  prompt-suffix rows attend only chunk 0, the recomputed positions and the causal suffix;
   RMASK          a recomputed context row attends only chunk 0, the recomputed rows of earlier chunks and the
                  causal prefix of its own chunk.
@@ -31,14 +31,11 @@ def dense_reference(q, k, v, positions):
     return torch.einsum('qhgk,khd->qhgd', scores.softmax(-1), v.float()).reshape_as(q)
 
 
-def suffix_plan(positions, bounds, allowed, soft=False, last_free=False):
+def suffix_plan(positions, bounds, allowed):
     """Question-mask plan of one prefill step (identical at every layer): the prompt-suffix rows, their contiguous
-    position range and the varlen offsets of the FlashAttention calls; with soft, also the stale context positions
-    (context minus `allowed`); with last_free, the last prompt row is left out of the mask. None when the step has
-    no masked row."""
+    position range and the varlen offsets of the FlashAttention calls. None when the step has no suffix row."""
     ctx = int(bounds[-2])
-    masked = (positions >= ctx) & (positions < int(bounds[-1]) - 1) if last_free else positions >= ctx
-    rows = torch.nonzero(masked)[:, 0]
+    rows = torch.nonzero(positions >= ctx)[:, 0]
     if len(rows) == 0:
         return None
     a, z = int(positions[rows[0]]), int(positions[rows[-1]]) + 1
@@ -46,23 +43,14 @@ def suffix_plan(positions, bounds, allowed, soft=False, last_free=False):
         raise RuntimeError('Masked suffix rows must be contiguous')
     dev = positions.device
     i32 = lambda x: torch.tensor(x, device=dev, dtype=torch.int32)
-    plan = dict(rows=rows, ctx=ctx, z=z, allowed=allowed, cq=i32([0, len(rows)]), ckA=i32([0, len(allowed)]),
-                ckB=i32([0, z - ctx]), stale=None)
-    if soft:
-        keep = torch.ones(ctx, dtype=torch.bool, device=dev); keep[allowed.to(dev)] = False
-        stale = torch.nonzero(keep)[:, 0]
-        if len(stale):
-            plan.update(stale=stale, ckC=i32([0, len(stale)]))
-    return plan
+    return dict(rows=rows, ctx=ctx, z=z, allowed=allowed, cq=i32([0, len(rows)]), ckA=i32([0, len(allowed)]),
+                ckB=i32([0, z - ctx]))
 
 
-def masked_suffix_attention(query, k, v, plan, scale, out, penalty=None, record=None):
+def masked_suffix_attention(query, k, v, plan, scale, out):
     """Question mask: prompt-suffix rows (positions >= ctx) attend only the context keys in `allowed` (chunk 0 and
     the recomputed positions) and the causal suffix; reused stale keys are hidden. Rows < ctx keep the output already
-    in `out`. Two varlen FlashAttention calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions.
-    Soft mask (penalty in nats, treekv_sqm*): the stale keys stay visible with every logit lowered by `penalty`, a third
-    call whose log-sum-exp is shifted by -penalty before the merge. record (treekv_qmstat; output unchanged) receives
-    lse_stale - lse_allowed per head, for the last masked row and averaged over the masked rows."""
+    in `out`. Two varlen FlashAttention calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions."""
     from vllm.vllm_flash_attn import flash_attn_varlen_func
     if plan is None:
         return
@@ -75,20 +63,8 @@ def masked_suffix_attention(query, k, v, plan, scale, out, penalty=None, record=
     oA, lA = run(k[allowed], v[allowed], plan['ckA'], False)
     oB, lB = run(k[ctx:z], v[ctx:z], plan['ckB'], True)
     lA = lA.transpose(0, 1)[..., None].float(); lB = lB.transpose(0, 1)[..., None].float()
-    if record is not None and plan['stale'] is not None:
-        stale = plan['stale']
-        d = (run(k[stale], v[stale], plan['ckC'], False)[1].transpose(0, 1).float() - lA[..., 0])
-        record(dict(last_row=d[-1].tolist(), mean_rows=d.mean(0).tolist(), rows=len(d), stale_keys=len(stale),
-                    allowed_keys=len(allowed)))
-    if penalty is None or plan['stale'] is None:
-        m = torch.maximum(lA, lB); wA = (lA - m).exp(); wB = (lB - m).exp()
-        merged = ((oA.float() * wA + oB.float() * wB) / (wA + wB)).to(out.dtype)
-    else:
-        stale = plan['stale']
-        oC, lC = run(k[stale], v[stale], plan['ckC'], False)
-        lC = lC.transpose(0, 1)[..., None].float() - penalty
-        m = torch.maximum(torch.maximum(lA, lB), lC); wA = (lA - m).exp(); wB = (lB - m).exp(); wC = (lC - m).exp()
-        merged = ((oA.float() * wA + oB.float() * wB + oC.float() * wC) / (wA + wB + wC)).to(out.dtype)
+    m = torch.maximum(lA, lB); wA = (lA - m).exp(); wB = (lB - m).exp()
+    merged = ((oA.float() * wA + oB.float() * wB) / (wA + wB)).to(out.dtype)
     out.view(len(query), *q.shape[1:])[rows] = merged
 
 
@@ -186,19 +162,8 @@ def install(layer, sparse):
             v = v_cache[slots // sparse.block_size, slots % sparse.block_size]
         if sparse.masks:
             rplan, splan = sparse.mask_plans(query.device, len(k))
-            if not sparse.question_mask or sparse.last_row_free:
-                # treekv_noqm: every row first gets plain positional attention; RMASK then overwrites the context rows
-                # (treekv_qmlast: and the question mask the suffix rows but the last).
-                positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
-                                     sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,
-                                     sm_scale=impl.scale)
             rmask_attention(query, k, v, rplan, impl.scale, output)
-            if sparse.question_mask:
-                record = None
-                if sparse.method == 'treekv_qmstat':
-                    record = lambda d: sparse.selection_diagnostics.append(dict(kind='question_mass',
-                        layer=sparse.layer_index, request_id=sparse.request.request_id, **d))
-                masked_suffix_attention(query, k, v, splan, impl.scale, output, sparse.question_penalty, record)
+            masked_suffix_attention(query, k, v, splan, impl.scale, output)
         elif not contiguous:
             positional_attention(query, k, v, output, sparse.fusion_zero, sparse.fusion_q_len, sparse.fusion_zero,
                                  sparse.fusion_k_len, sparse.fusion_positions, len(query), is_causal=True,

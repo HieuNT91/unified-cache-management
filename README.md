@@ -3,7 +3,7 @@
 Một runtime duy nhất (vLLM 0.9.2 + connector UCM 0.3.0) cho bài toán: prompt dài được ghép từ các chunk
 đã có KV cache (mỗi chunk được encode **một mình**, vị trí gốc), phần hậu tố (câu hỏi) luôn tính mới.
 Mỗi method chọn một tập token ngữ cảnh để **tính lại** ở mọi layer; phần còn lại dùng KV cũ.
-Bốn method dùng chung engine, chung prompt token id, chung lịch chunked prefill — chỉ khác cách chọn:
+Mọi method dùng chung engine, chung prompt token id, chung lịch chunked prefill — chỉ khác cách chọn:
 
 | method | chọn token nào để tính lại |
 |---|---|
@@ -11,6 +11,9 @@ Bốn method dùng chung engine, chung prompt token id, chung lịch chunked pre
 | `prophetkv` | ProphetKV: các hàng câu hỏi dò cache cũ qua mọi layer; top-k theo attention trung bình |
 | `cacheblend` | CacheBlend (code tác giả, `check_layers=[1]`): tính lại layer 0–1 cho mọi token; top-k theo độ lệch value layer 1 |
 | `treekv` | của ta: dò từ token câu hỏi đầu tiên tới hết prompt; cây Cartesian-min trên độ liên kết ghi lúc dựng chunk; top-k theo nhu cầu; 4 token đầu mỗi chunk (S4) bắt buộc và **tính trong ngân sách**; question mask + RMASK khi tính lại |
+| `treekv_qc` | **bản khuyến nghị**: `treekv` với điểm dò riêng theo câu hỏi, `max(trung bình attention các hàng đọc − attention của hàng đọc đầu tiên, 0)`; hàng đầu tiên (token câu hỏi đầu) chưa đọc nội dung câu hỏi nên là mốc "không câu hỏi". Phần còn lại giống hệt `treekv`, thêm ≈ 2–3% TTFT |
+| `epic` | EPIC / LegoLink (ICML'25), cùng ngân sách: các token đầu mỗi chunk, chia theo độ dài chunk |
+| `infoflow` | InfoFlow KV (ICML'26, code tác giả): câu hỏi dò cache cũ tới layer 25; top-k theo chuẩn L2 attention layer 22–25 |
 
 Ngân sách: `floor(ratio × eligible)` token, `eligible` = mọi token ngữ cảnh tái sử dụng (chunk 0 là tiền tố
 chính xác, không tính). Hậu tố luôn được tính. Tập chọn cố định một lần trước layer 0, rồi được tính lại ở
@@ -78,7 +81,7 @@ export CUDA_VISIBLE_DEVICES=GPU-<uuid>          # UUID, đúng --tp card
 PYTHON_BIN=/path/to/envs/ucm092/bin/python bash run.sh sweep \
     --model MODEL --manifest prepared/ruler_c4096/manifest.jsonl --chunk-size 4096 \
     --cache-root /big/disk/cache --output runs/qwen_ruler_c4096/s00 --shard 0 --shards 26 \
-    [--methods full prophetkv cacheblend treekv] [--percentages 10 20 30] [--tp 2] [--max-model-len 116736]
+    [--methods full prophetkv cacheblend treekv treekv_qc] [--percentages 10 20 30] [--tp 2] [--max-model-len 116736]
 ```
 
 Mỗi shard: một engine dày cho `full`, rồi một engine cache cho các method còn lại. Với từng prompt: dựng
@@ -94,6 +97,19 @@ TTFT ghép cặp, tăng tốc so với full).
 
 Kết quả mỗi ô: `OUT/<cấu hình>/<chỉ số prompt>/{result,diagnostics}.json`; tổng hợp sống trong
 `OUT/<cấu hình>/live_aggregation.*`.
+
+## Kết quả treekv_qc (Overall, 10 / 20 / 30%)
+
+Qwen3-4B-Instruct-2507 và Llama-3.1-8B-Instruct, chunk độc lập, cùng khung đo cho mọi method.
+
+| bảng | full | treekv_qc | treekv | ProphetKV | InfoFlow |
+|---|---|---|---|---|---|
+| Qwen RULER 64K c512 | 90.2 | 82.4 / 85.6 / 87.1 | 75.2 / 83.0 / 86.0 | 63.7 / 65.8 / 69.6 | 64.0 / 68.3 / 71.4 |
+| Qwen HELMET RAG 32K | 62.7 | 35.4 / 44.2 / 46.9 | 25.4 / 36.9 / 43.1 | 31.9 / 41.9 / 44.2 | 29.2 / 35.8 / 41.5 |
+| Qwen LongBench 2Wiki/HotpotQA/MuSiQue | 42.4 | 40.6 / 41.1 / 42.8 | 36.6 / 39.5 / 41.5 | 38.4 / 40.8 / 41.2 | 39.5 / 41.5 / 42.4 |
+| Llama RULER 64K c512 | 85.3 | 74.1 / 78.6 / 80.8 | 73.6 / 78.9 / 80.1 | 50.4 / 60.1 / 65.1 | 42.6 / 51.5 / 59.6 |
+| Llama HELMET RAG 32K | 69.7 | 57.2 / 59.4 / 61.9 | 50.8 / 59.2 / 59.4 | 44.2 / 51.7 / 52.5 | 42.2 / 44.7 / 48.9 |
+| Llama LongBench v1 c512 | 50.6 | 49.1 / 48.9 / 48.9 | 47.4 / 48.2 / 48.0 | 46.6 / 47.8 / 48.5 | 46.5 / 47.8 / 48.2 |
 
 ## Kiểm thử
 

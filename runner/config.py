@@ -1,12 +1,14 @@
 """Method registry and engine configuration; importable without CUDA.
 
-Six methods, each a fixed published (or our) algorithm with one knob, the recompute ratio:
+Seven methods, each a fixed published (or our) algorithm with one knob, the recompute ratio:
   full        dense prefill of the whole prompt, no KV reuse, no connector.
   prophetkv   ProphetKV: the question probes the stale cache through every layer; top-k by mean attention.
   cacheblend  CacheBlend (paper code): layers 0-1 recomputed for every token; top-k by the layer-1 value deviation.
   treekv      ours: probe from the question to the end of the prompt (first 4 tokens of every reused chunk
               recomputed in the probe), min-Cartesian tree over construction-time link strength, need-based top-k
               with those 4 tokens counted inside the budget; question mask and RMASK during recomputation.
+  treekv_qc   ours, recommended: treekv with a query-specific probe score, max(mean over reader rows - first reader
+              row, 0); the first reader row (the first question token) has not read the question's content yet.
   epic        EPIC / LegoLink (ICML'25) at a matched budget: the first tokens of every reused chunk, in proportion to
               its length (InfoFlow's 'EPIC (15%)' rule).
   infoflow    InfoFlow KV (ICML'26): the question probes the stale cache up to layer 25; top-k by the per-key L2 norm
@@ -16,22 +18,10 @@ Every cached method recomputes floor(ratio * eligible) context tokens, eligible 
 """
 from runner.profiles import PROFILES
 
-METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'epic', 'infoflow', 'treekv_noqm', 'treekv_nomask',
-           'prophetkv_mask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2', 'treekv_sqm4',
-           'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl')
-# Tree selection (TreeKV probe + selection). Diagnostic variants: treekv_noqm (no question mask), treekv_nomask (no
-# mask); prophetkv_mask is ProphetKV's selection with TreeKV's RMASK and question mask; treekv_qread / treekv_nos4 /
-# treekv_topk change one part of treekv_nomask's selection (ucm/sparse/prophetkv/selection.py); treekv_sqm{2,4,8} is
-# treekv with a soft question mask (stale keys visible to the suffix rows at a logit penalty); treekv_link is treekv
-# whose selection diagnostics also carry the link strength (offline ranking studies); treekv_qmlast is treekv whose
-# question mask spares the last prompt row (the row that produces the first answer token); treekv_qmstat is treekv
-# that also records, per layer and head, the log attention mass the masked suffix rows would give the hidden stale
-# keys relative to the visible context keys (lse_stale - lse_allowed); treekv_rows is treekv_link that also records
-# the probe scores per reader row and per KV-head group (query-specific vs query-independent attention); treekv_qc is
-# treekv whose probe score is contrasted against the first reader row (max(mean over rows - row q[0], 0)); treekv_qcl
-# is treekv_qc with treekv_qmlast's question mask (last prompt row free).
-TREEKV = ('treekv', 'treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_nos4', 'treekv_topk', 'treekv_sqm2',
-          'treekv_sqm4', 'treekv_sqm8', 'treekv_link', 'treekv_qmlast', 'treekv_qmstat', 'treekv_rows', 'treekv_qc', 'treekv_qcl')
+METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'treekv_qc', 'epic', 'infoflow')
+# treekv_qc is treekv whose probe score is query-specific: the mean attention over the reader rows minus the attention
+# of the first reader row (which has not read the question yet), clipped at 0. Everything else equals treekv.
+TREEKV = ('treekv', 'treekv_qc')
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).

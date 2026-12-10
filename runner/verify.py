@@ -46,7 +46,7 @@ def verify_diagnostics(workers, sample, method, ratio, tp, num_layers):
         if method in TREEKV:
             # The tree is built from construction-time link strength (not exported): check the budget, the range
             # and the forced chunk-start tokens, which are counted inside the budget.
-            forced = [] if method == 'treekv_nos4' else [x + i for x in b[1:-2] for i in range(4) if x + i < end]
+            forced = [x + i for x in b[1:-2] for i in range(4) if x + i < end]
             if (event['forced'] != forced or len(selected) != count or event['budget'] != count
                     or selected != sorted(set(selected)) or selected[0] < prefix or selected[-1] >= end
                     or not set(forced) <= set(selected)):

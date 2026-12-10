@@ -28,28 +28,18 @@ class RegistryTests(unittest.TestCase):
             configurations(percentages=[0])
 
     def test_variant_masks(self):
-        """treekv is the only shipped TreeKV; the diagnostic variants differ from it in exactly one factor."""
+        """treekv and treekv_qc share the tree selection and the masks; no other method masks."""
         from runner.config import TREEKV
         from ucm.sparse.prophetkv import prophetkv as worker
         from ucm.sparse.prophetkv.selection import TREEKV as WORKER_TREEKV
         self.assertEqual(METHODS[1:], worker.METHODS)
         self.assertEqual(TREEKV, WORKER_TREEKV)
-        expected = dict(prophetkv=(False, False, False), cacheblend=(False, False, False), epic=(False, False, False),
-                        infoflow=(False, False, False), treekv=(True, True, True), treekv_noqm=(True, True, False),
-                        treekv_nomask=(True, False, False), prophetkv_mask=(False, True, True),
-                        treekv_qread=(True, False, False), treekv_nos4=(True, False, False),
-                        treekv_topk=(True, False, False), treekv_sqm2=(True, True, True), treekv_sqm4=(True, True, True),
-                        treekv_sqm8=(True, True, True), treekv_link=(True, True, True),
-                        treekv_qmlast=(True, True, True), treekv_qmstat=(True, True, True),
-                        treekv_rows=(True, True, True), treekv_qc=(True, True, True),
-                        treekv_qcl=(True, True, True))
-        for method, (tree, masks, question) in expected.items():
+        expected = dict(prophetkv=(False, False), cacheblend=(False, False), epic=(False, False),
+                        infoflow=(False, False), treekv=(True, True), treekv_qc=(True, True))
+        self.assertEqual(set(expected), set(worker.METHODS))
+        for method, (tree, masks) in expected.items():
             sparse = NS(method=method)
-            self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse),
-                              worker.ProphetKV.question_mask.fget(sparse)), (tree, masks, question), method)
-            penalty = worker.ProphetKV.question_penalty.fget(sparse)
-            self.assertEqual(penalty, float(method[-1]) if method.startswith('treekv_sqm') else None, method)
-            self.assertEqual(worker.ProphetKV.last_row_free.fget(sparse), method in ('treekv_qmlast', 'treekv_qcl'), method)
+            self.assertEqual((method in TREEKV, worker.ProphetKV.masks.fget(sparse)), (tree, masks), method)
 
     def test_engine_config(self):
         full = engine_config('/m', 'qwen3-4b-instruct-2507', cached=False)
@@ -128,28 +118,15 @@ class TreeBudgetTests(unittest.TestCase):
         return NS(method=method, ratio=ratio, link_store=store, prompt_token_ids=tokens)
 
     def test_selection_variants(self):
+        """On the same probe scores, treekv_qc selects exactly what treekv does (only the probe score differs)."""
         from ucm.sparse.prophetkv import runtime
         b = (0, 64, 128, 192, 256, 512)
         scores = torch.rand(256)
         with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
             base = runtime.tree_selection(self.sparse(.25, b), scores, b)
-            for method in ('treekv_noqm', 'treekv_nomask', 'treekv_qread', 'treekv_sqm4', 'treekv_link',
-                           'treekv_qmlast', 'treekv_rows', 'treekv_qc', 'treekv_qcl'):  # same selection as treekv
-                self.assertEqual(runtime.tree_selection(self.sparse(.25, b, method), scores, b)[1].tolist(),
-                                 base[1].tolist())
-            self.assertNotIn('link_strength', base[2])
-            link = runtime.tree_selection(self.sparse(.25, b, 'treekv_link'), scores, b)[2]['link_strength']
-            self.assertEqual(runtime.tree_selection(self.sparse(.25, b, 'treekv_rows'), scores, b)[2]['link_strength'],
-                             link)
-            self.assertEqual(len(link), 192)
-            self.assertEqual([i for i, x in enumerate(link) if x is None], [0, 64, 128])
-            _, selected, extra = runtime.tree_selection(self.sparse(.25, b, 'treekv_nos4'), scores, b)
-            self.assertEqual(extra['forced'], [])
-            self.assertEqual(len(selected), 48)
-            _, selected, extra = runtime.tree_selection(self.sparse(.25, b, 'treekv_topk'), scores, b)
-            rest = [p for p in (torch.argsort(scores[64:], descending=True, stable=True) + 64).tolist()
-                    if p not in extra['forced']][:48 - len(extra['forced'])]
-            self.assertEqual(selected.tolist(), sorted(extra['forced'] + rest))
+            self.assertEqual(runtime.tree_selection(self.sparse(.25, b, 'treekv_qc'), scores, b)[1].tolist(),
+                             base[1].tolist())
+            self.assertEqual(len(base[1]), 48)
 
     def test_forced_tokens_are_inside_the_budget(self):
         from ucm.sparse.prophetkv import runtime
@@ -309,9 +286,9 @@ def _cpu_varlen(q, k, v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, cu_seqlens_k,
     return torch.einsum('hqk,khd->qhd', (s - lse[..., None]).exp(), vv), lse
 
 
-class SoftQuestionMaskTests(unittest.TestCase):
-    """attention.masked_suffix_attention against a dense reference: hard mask = allowed context + causal suffix;
-    soft mask (treekv_sqm*) = every context key, the stale ones with logits lowered by the penalty."""
+class QuestionMaskTests(unittest.TestCase):
+    """attention.masked_suffix_attention against a dense reference: the suffix rows attend the allowed context keys
+    (chunk 0 and the recomputed positions) and the causal suffix."""
 
     def setUp(self):
         torch.manual_seed(0)
@@ -330,58 +307,16 @@ class SoftQuestionMaskTests(unittest.TestCase):
     def tearDown(self):
         self.mods.stop()
 
-    def reference(self, penalty):
+    def test_matches_reference(self):
+        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
         q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
         s = torch.einsum('qhd,khd->hqk', q, self.k.repeat_interleave(g, 1)) * self.scale
         bias = torch.zeros(len(self.k))
         stale = torch.ones(self.ctx, dtype=torch.bool); stale[self.allowed] = False
-        bias[:self.ctx][stale] = float('-inf') if penalty is None else -penalty
-        causal = torch.arange(len(self.k))[None, :] > self.positions[:, None]
-        s = (s + bias).masked_fill(causal, float('-inf'))
-        return torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
-
-    def run_mask(self, penalty):
-        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
-        plan = suffix_plan(self.positions, self.bounds, self.allowed, soft=penalty is not None)
+        bias[:self.ctx][stale] = float('-inf')
+        s = (s + bias).masked_fill(torch.arange(len(self.k))[None, :] > self.positions[:, None], float('-inf'))
+        reference = torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
+        plan = suffix_plan(self.positions, self.bounds, self.allowed)
         out = torch.zeros(self.nq, *self.query.shape[1:])
-        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out, penalty)
-        return out
-
-    def test_hard_and_soft_match_reference(self):
-        for penalty in (None, 0., 2., 4., 8.):
-            torch.testing.assert_close(self.run_mask(penalty), self.reference(penalty), atol=1e-5, rtol=1e-5,
-                                       msg=str(penalty))
-
-    def test_soft_limits(self):
-        torch.testing.assert_close(self.run_mask(60.), self.run_mask(None), atol=1e-5, rtol=1e-5)
-        q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
-        s = torch.einsum('qhd,khd->hqk', q, self.k.repeat_interleave(g, 1)) * self.scale
-        s = s.masked_fill(torch.arange(len(self.k))[None, :] > self.positions[:, None], float('-inf'))
-        plain = torch.einsum('hqk,khd->qhd', s.softmax(-1), self.v.repeat_interleave(g, 1))
-        torch.testing.assert_close(self.run_mask(0.), plain, atol=1e-5, rtol=1e-5)
-
-    def test_last_row_free(self):
-        """treekv_qmlast: every suffix row but the last is masked; the last row keeps the plain attention in out."""
-        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
-        plan = suffix_plan(self.positions, self.bounds, self.allowed, last_free=True)
-        self.assertEqual(plan['rows'].tolist(), list(range(self.nq - 1)))
-        out = torch.full((self.nq, *self.query.shape[1:]), 7.)
-        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out)
-        torch.testing.assert_close(out[:-1], self.reference(None)[:-1], atol=1e-5, rtol=1e-5)
-        self.assertTrue(bool((out[-1] == 7.).all()))
-
-    def test_question_mass_record(self):
-        """treekv_qmstat: the hard-mask output is unchanged; the record is lse_stale - lse_allowed per head."""
-        from ucm.sparse.prophetkv.attention import masked_suffix_attention, suffix_plan
-        plan = suffix_plan(self.positions, self.bounds, self.allowed, soft=True)
-        got = []
-        out = torch.zeros(self.nq, *self.query.shape[1:])
-        masked_suffix_attention(self.query[self.ctx:], self.k, self.v, plan, self.scale, out, None, got.append)
-        torch.testing.assert_close(out, self.run_mask(None), atol=0, rtol=0)
-        q = self.query[self.ctx:]; g = q.shape[1] // self.k.shape[1]
-        s = torch.einsum('qhd,khd->qhk', q, self.k.repeat_interleave(g, 1)[:self.ctx]) * self.scale
-        stale = torch.ones(self.ctx, dtype=torch.bool); stale[self.allowed] = False
-        d = torch.logsumexp(s[..., stale], -1) - torch.logsumexp(s[..., ~stale], -1)
-        self.assertEqual(len(got), 1)
-        torch.testing.assert_close(torch.tensor(got[0]['last_row']), d[-1], atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(torch.tensor(got[0]['mean_rows']), d.mean(0), atol=1e-4, rtol=1e-4)
+        masked_suffix_attention(q, self.k, self.v, plan, self.scale, out)
+        torch.testing.assert_close(out, reference, atol=1e-5, rtol=1e-5)

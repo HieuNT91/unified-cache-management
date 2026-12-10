@@ -5,6 +5,8 @@
   treekv      probe from the first question token to the end of the prompt, with the first 4 tokens of every reused
               chunk recomputed in a local copy of the cache; need = tree_need(link strength, score); the same
               4 tokens per chunk are forced and counted inside the budget.
+  treekv_qc   treekv on a query-specific score: max(mean attention over the reader rows - attention of the first
+              reader row, 0), per context key; the first reader row has not read the question's content yet.
   cacheblend  CacheBlend (YaoJiayi/CacheBlend, vllm_blend/vllm/attention/backends/xformers.py): every context token
               is recomputed at layer 0 and layer 1 (its fresh K/V replace the stale K/V of those two layers);
               score = squared L2 distance between fresh and stale layer-1 values, summed over heads and dims.
@@ -140,20 +142,17 @@ def tree_selection(sparse, scores, b):
         s[a - b[1]:z - b[1]] = store[key]; s[a - b[1]] = -np.inf
     u = eligible.double().cpu().numpy(); u = u / max(u.sum(), 1e-30)
     need = tree_need(s, u)
-    forced = [] if sparse.method == 'treekv_nos4' else forced_positions(b)
+    forced = forced_positions(b)
     count = math.floor(len(eligible) * sparse.ratio)
     if count < len(forced):
         raise ValueError(f'Budget {count} is below the {len(forced)} forced chunk-start tokens; raise the ratio')
     chosen = set(forced)
-    rank = u if sparse.method == 'treekv_topk' else need
-    for p in np.argsort(-rank, kind='stable') + b[1]:
+    for p in np.argsort(-need, kind='stable') + b[1]:
         if len(chosen) >= count:
             break
         chosen.add(int(p))
     selected = torch.tensor(sorted(chosen), device=scores.device, dtype=torch.long)
     extra = dict(budget=count, forced=forced, tree_seconds=time.perf_counter() - t0)
-    if sparse.method in ('treekv_link', 'treekv_rows'):  # chunk starts (-inf gaps) as None
-        extra['link_strength'] = [None if np.isinf(x) else round(float(x), 5) for x in s]
     return eligible, broadcast(selected), extra
 
 
@@ -161,7 +160,7 @@ def readers(sparse):
     """Probe rows, relative to the fresh suffix: the question (ProphetKV) or everything from the first question
     token to the end of the prompt (TreeKV)."""
     b, q = sparse.request.boundaries, sparse.request.question_positions
-    rows = range(q[0], b[-1]) if sparse.method in TREEKV and sparse.method != 'treekv_qread' else q
+    rows = range(q[0], b[-1]) if sparse.method in TREEKV else q
     return [p - b[-2] for p in rows]
 
 
@@ -183,7 +182,7 @@ def probe(sparse, query_budget=16384):
     positions = torch.arange(b[-2], b[-1], device=device)
     residual = None
     qp = torch.tensor(readers(sparse), device=device)
-    s4 = sparse.method in TREEKV and sparse.method != 'treekv_nos4'
+    s4 = sparse.method in TREEKV
     infoflow = sparse.method == 'infoflow'
     if s4:
         # The first S4 tokens of every reused chunk are the sinks every later token of the chunk attends; left stale
@@ -196,11 +195,7 @@ def probe(sparse, query_budget=16384):
         r4 = None
         z4 = torch.zeros(1, device=device, dtype=torch.int32)
     scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
-    by_row = sparse.method == 'treekv_rows'
-    if by_row:  # diagnostic: the same probe attention per reader row and per KV-head group (means over layers)
-        row_scores = torch.zeros(len(qp), b[-2], device=device, dtype=torch.float32)
-        group_scores = None
-    contrast = sparse.method in ('treekv_qc', 'treekv_qcl')
+    contrast = sparse.method == 'treekv_qc'
     if contrast:  # attention of the first reader row, which has not read the question's content yet
         null_scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
     blocks = sparse.attn_metadata.block_table[0].long()
@@ -245,15 +240,6 @@ def probe(sparse, query_budget=16384):
             del layer_scores
             if contrast:
                 null_scores.add_(context_importance(q[qp[:1]], ck))
-            if by_row:
-                for j in range(len(qp)):
-                    row_scores[j].add_(context_importance(q[qp[j:j + 1]], ck))
-                g = q.shape[1] // ck.shape[1]
-                if group_scores is None:
-                    group_scores = torch.zeros(ck.shape[1], b[-2], device=device, dtype=torch.float32)
-                for h in range(ck.shape[1]):
-                    group_scores[h].add_(context_importance(q[qp][:, h * g:(h + 1) * g].contiguous(),
-                                                            ck[:, h:h + 1].contiguous()))
         full_k = torch.cat((ck, k)); full_v = torch.cat((cv, v))
         next_hidden, next_residual = [], []
         for a in range(0, n_suffix, query_budget):
@@ -281,15 +267,6 @@ def probe(sparse, query_budget=16384):
     extra = {}
     if sparse.method in TREEKV:
         eligible, selected, extra = tree_selection(sparse, scores, b)
-        if by_row:  # top 2*budget eligible tokens by score; values are layer means (one TP rank's KV groups)
-            row_scores = all_reduce(row_scores.div_(len(model.layers))) / tp_group().world_size
-            group_scores.div_(len(model.layers))
-            top = torch.argsort(eligible, descending=True, stable=True)[:2 * extra['budget']]
-            extra['row_index'] = top.tolist()
-            extra['row_positions'] = [b[-2] + p for p in qp.tolist()]
-            extra['row_scores'] = [[float(f'{x:.4g}') for x in r] for r in row_scores[:, b[1]:][:, top].tolist()]
-            extra['group_scores'] = [[float(f'{x:.4g}') for x in r] for r in group_scores[:, b[1]:][:, top].tolist()]
-            del row_scores, group_scores
     else:
         eligible = scores[b[1]:]
         selected = broadcast(select(eligible, b[1], sparse.ratio))
