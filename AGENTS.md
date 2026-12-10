@@ -1,4 +1,4 @@
-# AdaTreev1.2 agent rules
+# AdaTreev1.3 agent rules
 
 Work only in this branch/worktree. Preserve the primary checkout, other worktrees,
 prepared datasets, accepted results and caches from existing experiments.
@@ -6,7 +6,7 @@ Do not read or modify `.trash/`. Keep data, weights, local `.env`, cache and res
 out of Git. `config/.env.example` is the only environment template.
 
 This branch runs Qwen3-32B RULER64K thinking and LongBench v2 with no-cache
-and fixed AdaTree at chunk4096/2048. Do not add fitting or configuration sweeps.
+and AdaTree using TreeKV-QC at chunk4096/2048. Do not add fitting or configuration sweeps.
 Preserve original prepared token IDs, input/model/protocol hashes, independent
 chunk KV construction, all-layer alignment, cache immutability and retirement.
 Chunk boundaries are metadata, never inserted tokens. Preserve prepared prompt formatting and tokenization.

@@ -41,7 +41,16 @@ for n,m,d in [(7,3,16),(129,65,32),(145,63,80)]:
         ragged_positions_attention_fwd(q,k,v,out,zero,torch.tensor([m],dtype=torch.int32),
             zero,torch.tensor([n],dtype=torch.int32),positions,m)
         torch.testing.assert_close(out,dense_reference(q,k,v,positions),atol=2e-5,rtol=2e-4)
-print('six FP32 causal/GQA/partial-tile interpreter cases passed; CPU only')
+from ucm.sparse.prophetkv.tree_attention import dense_reference as masked_reference, rmask_attention, rmask_plan
+bounds=[0,32,96,128,145,153]
+selected=torch.tensor([32,46,90,96,97,123,128,144])
+positions=torch.cat((selected, torch.arange(145,153)))
+q=torch.randn(len(positions),4,32); k=torch.randn(153,2,32); v=torch.randn_like(k)
+out=torch.zeros_like(q)
+rmask_attention(q,k,v,rmask_plan(positions,bounds,selected,len(k)),32**-.5,out)
+reference=masked_reference(q[:len(selected)],k,v,selected,bounds,selected)
+torch.testing.assert_close(out[:len(selected)],reference,atol=2e-5,rtol=2e-4)
+assert torch.count_nonzero(out[len(selected):]) == 0
 '''
         result=subprocess.run([sys.executable,'-c',script],cwd=ROOT,capture_output=True,text=True,timeout=60,
             env=dict(os.environ,CUDA_VISIBLE_DEVICES='',TRITON_INTERPRET='1',PYTHONPATH=str(ROOT)))

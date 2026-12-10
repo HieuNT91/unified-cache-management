@@ -20,6 +20,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RunControllerTests(unittest.TestCase):
+    def test_cached_only_plan_and_supervisor(self):
+        for dataset in ('longbench-v2', 'ruler'):
+            with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as tmp:
+                args = fixture(Path(tmp), dataset, 4096)
+                args.cached_only = True
+                collection.adopt(args)
+                protocol, rows = collection.stage(args.root, 'tree')
+                _, plan, _ = collection.load(args.root)
+                self.assertEqual(protocol['scheduled_actions'], ['adatree-v1'])
+                self.assertEqual(protocol['phase_order'], ['cached'])
+                self.assertEqual(plan['answers'], len(rows))
+                self.assertEqual(plan['baseline_answers'], 0)
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    collection.report(args.root, final=True)
+                self.assertFalse((args.root/'tree/complete.json').exists())
+                with patch.object(collection.control, 'execute_phase') as execute, patch.object(collection, 'report') as report:
+                    collection.supervise(args.root)
+                self.assertEqual([call.args[2] for call in execute.call_args_list], ['cached'])
+                report.assert_called_once_with(args.root, final=True)
+                self.assertEqual(collection.read(args.root/'tree/complete.json')['baseline_answers'], 0)
+                args.cached_only = False
+                with self.assertRaisesRegex(ValueError, 'parameters differ'):
+                    collection.adopt(args)
+
     def test_both_datasets_and_chunks_keep_prepared_bytes_and_share_policy(self):
         for dataset in ('ruler', 'longbench-v2'):
             for chunk in (4096, 2048):
@@ -30,7 +54,7 @@ class RunControllerTests(unittest.TestCase):
                     protocol,rows=collection.stage(args.root,'tree')
                     self.assertEqual(protocol['scheduled_actions'], ['adatree-v1','nocache'])
                     self.assertEqual(protocol['phase_order'], ['cached','baseline'])
-                    self.assertEqual(protocol['run_profile'], 'adatree-v1.2')
+                    self.assertEqual(protocol['run_profile'], 'adatree-v1.3')
                     self.assertEqual(protocol['percentages'], [5,20,60])
                     self.assertEqual(protocol['answer_seeds'], [0])
                     self.assertEqual(protocol['answer_generation']['thinking_cap'],2048)
@@ -151,12 +175,12 @@ class RunControllerTests(unittest.TestCase):
                 if command=='prepare':self.assertNotIn('--prepared-answer-seeds',argv)
                 else:
                     self.assertIn('--followup-nocache',argv)
-                    self.assertEqual(argv[argv.index('--number-gpus')+1],'4')
+                    self.assertEqual(argv[argv.index('--number-gpus')+1], '10' if dataset == 'ruler' else '4')
                     self.assertEqual(argv[argv.index('--tp')+1],'2')
                     self.assertEqual(argv[argv.index('--kv-chunk-size')+1], '4096')
                     self.assertEqual(argv[argv.index('--seed')+1], '42')
                     self.assertEqual(argv[argv.index('--percentages')+1:], ['5','20','60'])
-                    label = Path('adatree-v1.2') / dataset
+                    label = Path('adatree-v1.3') / dataset
                     if dataset == 'ruler':
                         label /= 'chunk4096'
                         self.assertNotIn('--answer-seeds', argv)
@@ -187,6 +211,29 @@ class RunControllerTests(unittest.TestCase):
                         self.assertEqual(argv[start:argv.index('--percentages')], selected.split())
                 self.assertEqual(len(set(targets)), 1)
 
+    def test_launcher_reuses_0412_inputs_and_gpu_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reference = root/'settings.json'
+            capture = root/'python'
+            capture.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                               'if sys.argv[1] == "-c": os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n'
+                               'print(json.dumps(sys.argv[1:]))\n')
+            capture.chmod(0o755)
+            env = dict(PATH=os.environ['PATH'], PYTHON_BIN=str(capture), SETTINGS_0412=str(reference))
+            for dataset, count in [('ruler', 10), ('longbench-v2', 4)]:
+                devices = [f'GPU-00000000-0000-0000-0000-{i:012d}' for i in range(count)]
+                reference.write_text(json.dumps(dict(dataset=dataset, model='/model', prepared='/prepared dir',
+                    groups=[devices[i:i+2] for i in range(0, count, 2)])))
+                args = json.loads(subprocess.check_output(['bash', ROOT/'run.sh', 'start', dataset], env=env))
+                self.assertEqual(args[args.index('--prepared')+1], '/prepared dir')
+                self.assertEqual(args[args.index('--model')+1], '/model')
+                self.assertEqual(args[args.index('--devices')+1], ','.join(devices))
+                self.assertEqual(args[args.index('--number-gpus')+1], str(count))
+                reference.unlink()
+                status = json.loads(subprocess.check_output(['bash', ROOT/'run.sh', 'status', dataset], env=env))
+                self.assertEqual(status[-1], args[args.index('--root')+1])
+
     def test_stop_uses_process_receipts_when_prepared_inputs_are_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
             args=fixture(Path(tmp),'ruler',4096)
@@ -211,7 +258,7 @@ class RunControllerTests(unittest.TestCase):
                     env=dict(PATH=os.environ['PATH'],UCM_ENV_FILE=str(env_file)),text=True,capture_output=True)
                 self.assertEqual(proc.returncode,0,proc.stderr)
                 argv,cuda=json.loads(proc.stdout);self.assertEqual(cuda,'')
-                target=temp/'results/adatree-v1.2'
+                target=temp/'results/adatree-v1.3'
                 target=target/'ruler/chunk4096'
                 self.assertEqual(argv[-1],str(target))
                 if command.endswith('stop'):

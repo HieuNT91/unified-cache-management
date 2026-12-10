@@ -213,9 +213,9 @@ class StatusTests(unittest.TestCase):
                         if case == 'adatree-v1':
                             features = ({'spatial64_L17': .3, 'spatial64_L43': .32} if chunk == 4096 else
                                         {'D60_p90': .7, 'T5_1_mean': .7, 'D20_mean': .6})
-                            record.update(executed_action='tree-prophetkv-5', independent_probes=0,
+                            record.update(executed_action='treekv_qc-5', independent_probes=0,
                                           routing=dict(schema=protocol_for(chunk), features=features,
-                                                       action='tree-prophetkv-5', ratio=.05, chunk_size=chunk,
+                                                       action='treekv_qc-5', ratio=.05, chunk_size=chunk,
                                                        independent_probes=0, feature_mask_only=True,
                                                        included_in_native_probe=True, request_id='request'))
                         publish(root, case, row, protocol, record, [], seed=0)

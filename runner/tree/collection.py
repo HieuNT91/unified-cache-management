@@ -2,7 +2,7 @@
 from runner.tree.prophetkv import METHOD, PROTOCOL
 
 SCHEMA = 'tree-prophetkv-thinking-collection-v1'
-RUN_PROFILE = 'adatree-v1.2'
+RUN_PROFILE = 'adatree-v1.3'
 RATIOS = (5, 20, 60)
 
 
@@ -53,6 +53,7 @@ def collection_actions(protocol):
     from scripts.collection.collection_v3 import seeds
     size = chunk_size(protocol)
     selected_seeds = seeds(protocol)
+    followup = protocol.get('followup_nocache')
     if (protocol.get('run_profile', protocol.get('reproduction')) != RUN_PROFILE
             or size not in (2048, 4096)
             or protocol.get('adaptive_routing') != protocol_for(size)
@@ -60,11 +61,14 @@ def collection_actions(protocol):
             or protocol.get('dataset') not in ('ruler', 'longbench-v2')
             or (protocol['dataset'] == 'ruler' and selected_seeds != [0])
             or protocol.get('answer_generation') != answer_generation()
-            or protocol.get('followup_nocache') is not True
+            or type(followup) is not bool
+            or protocol.get('phase_order') != (['cached', 'baseline'] if followup else ['cached'])
             or protocol.get('baseline_source') is not None):
-        raise ValueError('AdaTreev1.2 requires its fixed chunk router and matching new no-cache answers')
-    return [dict(id=METHOD, method=METHOD, ratio=None),
-            dict(id='nocache', method='baseline', ratio=None)]
+        raise ValueError('Invalid AdaTreev1.3 router or run schedule')
+    scheduled = [dict(id=METHOD, method=METHOD, ratio=None)]
+    if followup:
+        scheduled.append(dict(id='nocache', method='baseline', ratio=None))
+    return scheduled
 
 
 def configure_engine(config, cache, protocol):

@@ -1,5 +1,6 @@
 """Fixed AdaTreeV1 routing receipts and native answer validation."""
 
+from runner.tree.prophetkv import METHOD as TREEKV_QC
 from ucm.sparse.prophetkv.adatree import PROTOCOL as SCHEMA
 
 METHOD = 'adatree-v1'
@@ -39,7 +40,7 @@ def validate_routing(workers, sample, request_id, tp, chunk_size=4096):
         common = current
     if common is None:
         raise RuntimeError('Missing AdaTreeV1 routing event')
-    verify_diagnostics(workers, sample, 'tree-prophetkv', common['ratio'], tp)
+    verify_diagnostics(workers, sample, TREEKV_QC, common['ratio'], tp)
     return dict(schema=schema, **common, **({'chunk_size': chunk_size} if chunk_size != 4096 else {}),
                 request_id=request_id, independent_probes=0,
                 feature_mask_only=True, included_in_native_probe=True)

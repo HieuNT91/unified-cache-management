@@ -12,7 +12,7 @@ class ConfigurationTests(unittest.TestCase):
         config = engine_config('/model', 'adatree-v1', cache_dir='/fresh')
         extra = config['kv_transfer_config']['kv_connector_extra_config']
         self.assertTrue(extra['adatree_v1'])
-        self.assertEqual(extra['ucm_sparse_config']['ProphetKV']['method'], 'tree-prophetkv')
+        self.assertEqual(extra['ucm_sparse_config']['ProphetKV']['method'], 'treekv_qc')
         self.assertEqual(extra['ucm_sparse_config']['ProphetKV']['ratio'], .05)
         self.assertFalse(extra['tree_f3']['readonly'])
         with self.assertRaises(ValueError):
@@ -27,7 +27,7 @@ class ConfigurationTests(unittest.TestCase):
                     connector=NS(worker_request_id=None, store=NS(pending={})), tree_f3_config={})
         result = configure_sparse(sparse, 'adatree-v1', None)
         self.assertEqual(result['method'], 'adatree-v1')
-        self.assertEqual(sparse.method, 'tree-prophetkv')
+        self.assertEqual(sparse.method, 'treekv_qc')
         self.assertTrue(sparse.adatree_v1)
         self.assertEqual(sparse.ratio, .05)
         configure_sparse(sparse, 'tree-prophetkv', .4)
@@ -62,7 +62,7 @@ class RoutingEvidenceTests(unittest.TestCase):
                        features=values, action=action, ratio=ratio,
                        independent_probes=0, feature_mask_only=True)
         selection = dict(kind='prophetkv_selection', request_id='answer', selection_method=METHOD,
-            tree_protocol=PROTOCOL, scores=[1.]*128, selected_positions=selected,
+            tree_protocol=PROTOCOL, score_rule='mean_reader_minus_first_reader_clamped', scores=[1.]*128, selected_positions=selected,
             selected_count=count, eligible_count=128, ratio=ratio, unit_budget=count,
             forced=forced, f3_links=[1.]*128, f3_layers=list(range(16)),
             question_positions=sample['question_positions'], probe_question_positions=list(range(300,448)),
@@ -93,6 +93,7 @@ class RoutingEvidenceTests(unittest.TestCase):
             lambda w: w[0]['diagnostics'][0].update(independent_probes=1),
             lambda w: w[0]['diagnostics'][0].update(feature_mask_only=False),
             lambda w: w[0]['diagnostics'][0].update(request_id='other'),
+            lambda w: w[0]['diagnostics'][1].update(score_rule='mean_reader'),
             lambda w: w[0]['diagnostics'].append(copy.deepcopy(w[0]['diagnostics'][0])),
             lambda w: w[1]['diagnostics'].pop(),
             lambda w: w[1].update(rank=0),

@@ -3,7 +3,7 @@ import json
 import math
 from pathlib import Path
 
-METHOD = 'tree-prophetkv'
+METHOD = 'treekv_qc'
 PROTOCOL = 'tree-prophetkv-f3-local16-source-tree-s4-in-budget-v1'
 SOURCE_COMMIT = 'f96cb874c7becddd868f8f47872701f6111489ac'
 
@@ -82,14 +82,15 @@ def snapshot_f3(cache, namespace, samples):
     return result
 
 
-def validate_selection(event, sample, ratio):
+def validate_selection(event, sample, ratio, method=METHOD):
     """Replay the source tree from native F3 evidence, then apply the S4 budget."""
     import numpy as np
     from ucm.sparse.prophetkv.tree_selection import select_tree
     bounds = sample['boundaries']
     count, forced = budget(bounds, ratio)
     links = event.get('f3_links', [])
-    if (event.get('selection_method') != METHOD or event.get('tree_protocol') != PROTOCOL
+    if (event.get('selection_method') != method or event.get('tree_protocol') != PROTOCOL
+            or (method == METHOD and event.get('score_rule') != 'mean_reader_minus_first_reader_clamped')
             or event.get('ratio') != ratio or event.get('unit_budget') != count
             or event.get('forced') != forced or event.get('selected_count') != count
             or event.get('eligible_count') != bounds[-2]-bounds[1]

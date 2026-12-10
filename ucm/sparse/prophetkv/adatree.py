@@ -2,11 +2,13 @@
 import math
 from numbers import Integral
 
+from runner.tree.prophetkv import METHOD
+
 
 FEATURE_NAMES = ('spatial64_L17', 'spatial64_L43')
 FEATURE_NAMES_2048 = ('D60_p90', 'T5_1_mean', 'D20_mean')
-PROTOCOL = 'adatree-v1.2-native-spatial64-v1'
-PROTOCOL_2048 = 'adatree-v1.1-native-chunk2048-v1'
+PROTOCOL = 'adatree-v1.3-spatial64-treekv-qc'
+PROTOCOL_2048 = 'adatree-v1.3-chunk2048-treekv-qc'
 
 
 def feature_names(chunk_size=4096):
@@ -38,7 +40,7 @@ def route_features(*values, chunk_size=4096, **features):
     else:
         early, late = values
         percent = 5 if max(early, late) <= .38 else 20 if (3 * early + late) / 4 <= .40 else 60
-    return f'tree-prophetkv-{percent}'
+    return f'{METHOD}-{percent}'
 
 
 def compute_features(raw, scores, boundaries, chunk_size=4096, *, tp_group=None):

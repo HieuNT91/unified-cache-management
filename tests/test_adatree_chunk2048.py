@@ -59,9 +59,9 @@ class Chunk2048Tests(unittest.TestCase):
             expected = (5 if retention <= .737 else 20) if d60 <= .734 else (20 if d20 <= .693 else 60)
             values = torch.tensor([d60, retention, d20], dtype=torch.float64)
             self.assertEqual(int(decide(values, 2048)), expected)
-            self.assertEqual(route_features(*values.tolist(), chunk_size=2048), f'tree-prophetkv-{expected}')
+            self.assertEqual(route_features(*values.tolist(), chunk_size=2048), f'treekv_qc-{expected}')
             named = dict(zip(feature_names(2048), values.tolist()))
-            self.assertEqual(route_features(**named, chunk_size=2048), f'tree-prophetkv-{expected}')
+            self.assertEqual(route_features(**named, chunk_size=2048), f'treekv_qc-{expected}')
 
     def test_invalid_features_and_chunk_schema_fail_closed(self):
         for size in (None, True, 1024, 2048., '2048'):
@@ -123,7 +123,7 @@ class Chunk2048Tests(unittest.TestCase):
         from runner.router.adatree import validate_routing
         event = dict(kind='adatree_v1', schema=protocol_for(2048), chunk_size=2048,
                      request_id='read', features=dict(D60_p90=.8, T5_1_mean=.8, D20_mean=.8),
-                     action='tree-prophetkv-60', ratio=.6, independent_probes=0, feature_mask_only=True)
+                     action='treekv_qc-60', ratio=.6, independent_probes=0, feature_mask_only=True)
         workers = [dict(rank=i, diagnostics=[copy.deepcopy(event),
                     dict(kind='prophetkv_selection', request_id='read')]) for i in range(2)]
         with patch('runner.runtime.generation.verify_diagnostics') as verify:
@@ -152,9 +152,9 @@ class Chunk2048Tests(unittest.TestCase):
         self.assertEqual(prepared, before)
         routing = dict(schema=protocol_for(2048), chunk_size=2048,
                        features=dict(D60_p90=.734, T5_1_mean=.737, D20_mean=.8),
-                       action='tree-prophetkv-5', ratio=.05, independent_probes=0,
+                       action='treekv_qc-5', ratio=.05, independent_probes=0,
                        feature_mask_only=True, included_in_native_probe=True, request_id='read')
-        record = dict(routing=routing, executed_action='tree-prophetkv-5', independent_probes=0)
+        record = dict(routing=routing, executed_action='treekv_qc-5', independent_probes=0)
         with patch('runner.tree.collection.inventory', return_value={'adatree-v1': {}}):
             validate_record(protocol, record)
             record['routing']['chunk_size'] = 4096

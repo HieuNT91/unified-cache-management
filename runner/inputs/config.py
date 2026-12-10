@@ -1,5 +1,7 @@
 """Shared clean method configuration; importable without CUDA."""
-METHODS = ('baseline', 'prophetkv', 'tree-prophetkv', 'adatree-v1')
+from runner.tree.prophetkv import METHOD as TREEKV_QC
+
+METHODS = ('baseline', 'prophetkv', 'tree-prophetkv', TREEKV_QC, 'adatree-v1')
 WINDOW = 131072
 PREFILL_BUDGET = 16384
 ROPE = dict(rope_type='yarn', factor=4.0, original_max_position_embeddings=32768)
@@ -33,7 +35,7 @@ def engine_config(model, method, ratio=None, tp=4,
     if method != 'baseline':
         if cache_dir is None:
             raise ValueError('Cached methods require a cache directory')
-        native_method = 'tree-prophetkv' if adaptive else method
+        native_method = TREEKV_QC if adaptive else method
         sparse = dict(method=native_method, ratio=ratio,
                       component_audit=False, compute_meta={})
         cfg['kv_transfer_config'] = dict(kv_connector='PersistentBlendConnector',
@@ -43,7 +45,7 @@ def engine_config(model, method, ratio=None, tp=4,
                     ucm_connector_config=dict(storage_backends=str(cache_dir),
                         use_direct=False, timeout_ms=120000))],
                 ucm_sparse_config={'ProphetKV': sparse, 'Blend': sparse}))
-    if method in ('tree-prophetkv', 'adatree-v1'):
+    if method in ('tree-prophetkv', TREEKV_QC, 'adatree-v1'):
         from pathlib import Path
         from runner.tree.prophetkv import PROTOCOL
         cfg['kv_transfer_config']['kv_connector_extra_config']['tree_f3'] = dict(

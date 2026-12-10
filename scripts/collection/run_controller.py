@@ -118,9 +118,10 @@ def adopt(args):
         settings.update(local_validation=True, validation_prompt_ids=selected)
     from ucm.sparse.prophetkv.adatree import protocol_for as routing_protocol
     from runner.router.adatree import answer_generation
+    followup = not getattr(args, 'cached_only', False)
     settings.update(run_profile=RUN_PROFILE, adaptive_routing=routing_protocol(settings.get('kv_chunk_size')),
-                    answer_generation=answer_generation(), followup_nocache=True,
-                    phase_order=['cached', 'baseline'])
+                    answer_generation=answer_generation(), followup_nocache=followup,
+                    phase_order=['cached', 'baseline'] if followup else ['cached'])
     collection_actions(settings)
     if (args.root/'settings.json').exists():
         old, _, _ = load(args.root)
@@ -227,7 +228,7 @@ def load(base):
     base = Path(base); settings = read(base/'settings.json'); plan = read(base/'plan.json')
     if (settings.get('schema') != SCHEMA or plan.get('schema') != SCHEMA
             or settings.get('run_profile', settings.get('reproduction')) != RUN_PROFILE):
-        raise ValueError('Not an AdaTreev1.2 run')
+        raise ValueError('Not an AdaTreev1.3 run')
     if (file_hash(base/'settings.json') != plan['settings_sha256']
             or file_hash(base/'rows.json') != plan['rows_sha256']
             or file_hash(Path(settings['prepared'])/'preparation.json') != plan['preparation_sha256']
@@ -335,7 +336,9 @@ def main():
                    help='Derive runtime chunk boundaries from unchanged prepared tokens; requires a new experiment')
     p.add_argument('--percentages', type=int, nargs='+', help='Fixed repair percentages: 5, 20, 60')
     p.add_argument('--adatree-v1', action='store_true', help='Only the fixed native-probe router')
-    p.add_argument('--followup-nocache', action='store_true', help='After all router engines exit, run no-cache with the same new policy')
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument('--followup-nocache', action='store_true', help='Run no-cache after AdaTree (default)')
+    scope.add_argument('--cached-only', action='store_true', help='Run AdaTree alone')
     p.add_argument('--role', choices=(ROLE,), default=ROLE)
     p.add_argument('--phase', choices=('cached', 'baseline'))
     p.add_argument('--attempt'); p.add_argument('--group', type=int, default=0)

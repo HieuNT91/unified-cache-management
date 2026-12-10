@@ -61,7 +61,7 @@ class AdaTreeFeatureTests(unittest.TestCase):
         ]
         for early, late, percent in cases:
             with self.subTest(early=early, late=late):
-                self.assertEqual(route_features(early, late), f'tree-prophetkv-{percent}')
+                self.assertEqual(route_features(early, late), f'treekv_qc-{percent}')
                 self.assertEqual(int(decide(torch.tensor([early, late], dtype=torch.float64))), percent)
 
     def test_invalid_native_inputs_or_receipt_fail(self):

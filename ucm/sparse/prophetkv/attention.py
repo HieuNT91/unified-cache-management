@@ -9,11 +9,14 @@ import torch
 DEFAULT_POSITION_ATTENTION_KERNEL = 'fa2-ragged-v1'
 
 
+def tile_config(rows):
+    return (32, 64, 4, 2) if rows <= 256 else (128, 64, 8, 3)
+
+
 def _tuned_ragged_attention(query, *args, **kwargs):
     """Use the fixed tile heuristic evaluated in the October 14 inference run."""
     from .causal_fa2_kernel import ragged_positions_attention_fwd
-    config = (32, 64, 4, 2) if len(query) <= 256 else (128, 64, 8, 3)
-    return ragged_positions_attention_fwd(query, *args, config=config, **kwargs)
+    return ragged_positions_attention_fwd(query, *args, config=tile_config(len(query)), **kwargs)
 
 
 def dense_reference(q, k, v, positions):
@@ -84,7 +87,7 @@ def install(layer, sparse):
         k_cache,v_cache=kv_cache.unbind(0)
         kernel_name = getattr(sparse, 'position_attention_kernel', DEFAULT_POSITION_ATTENTION_KERNEL)
         use_fa2 = kernel_name == '_ragged_positions_fa2_kernel'
-        tree = getattr(sparse, 'method', None) == 'tree-prophetkv'
+        tree = getattr(sparse, 'method', None) in ('tree-prophetkv', 'treekv_qc')
         if contiguous and not use_fa2 and not tree:
             # Native bottom-right causality is correct only for an actual,
             # contiguous suffix in original positions. This includes 0/100%
@@ -100,11 +103,9 @@ def install(layer, sparse):
             v=v_cache[slots//sparse.block_size,slots%sparse.block_size]
         if tree:
             from .tree_attention import rmask_attention, masked_suffix_attention
-            bounds = sparse.request.boundaries
-            rmask_attention(query, k, v, sparse.fusion_positions, bounds,
-                            sparse.coverage_selected, impl.scale, output, sparse=sparse)
-            allowed = torch.cat((torch.arange(bounds[1], device=query.device), sparse.coverage_selected))
-            masked_suffix_attention(query, k, v, sparse.fusion_positions, bounds, allowed, impl.scale, output)
+            rplan, splan = sparse.tree_mask_plans
+            rmask_attention(query, k, v, rplan, impl.scale, output)
+            masked_suffix_attention(query, k, v, splan, impl.scale, output)
         elif not contiguous or use_fa2:
             ragged_positions_attention_fwd(query,k,v,output,sparse.fusion_zero,
                 sparse.fusion_q_len,sparse.fusion_zero,sparse.fusion_k_len,
@@ -123,7 +124,7 @@ def install(layer, sparse):
             event=sparse.pending_audit[-1]
             event.update(causal_attention_verified=passed,causal_audit_queries=len(indices),
                 causal_audit_heads=query.shape[1],causal_attention_max_abs_error=error.max(),
-                attention_backend='tree-prophetkv-masked' if tree else 'ragged_positions_fa2' if (use_fa2 or
+                attention_backend=f'{sparse.method}-masked' if tree else 'ragged_positions_fa2' if (use_fa2 or
                     (not contiguous and kernel_name == DEFAULT_POSITION_ATTENTION_KERNEL))
                     else 'native_verified_contiguous_suffix' if contiguous else 'authors_position_causal_triton')
             if not passed:

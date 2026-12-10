@@ -36,8 +36,12 @@ class IntegratedProbeTests(unittest.TestCase):
             scored.append(q[:, 0, 0].tolist())
             for start in (128, 256):
                 torch.testing.assert_close(k[start:start+4, 0, 0], torch.arange(start, start+4).float())
+            if len(q) == 1:
+                weights = torch.full((len(k),), 2.)
+                weights[320:] = .5
+                return weights
             weights = torch.ones(len(k))
-            layer = len(scored) - 1
+            layer = len(scored) // 2
             if layer == 16:
                 weights[192:] = 0  # One of four eligible 64-token windows.
             if layer == 42:
@@ -50,6 +54,9 @@ class IntegratedProbeTests(unittest.TestCase):
 
         def reduce(value):
             reductions.append(tuple(value.shape))
+            if tp == 2 and value.ndim == 1:
+                # The other rank's reader means are 1, its null means 0.
+                return value + (1. if len(reductions) == 1 else 0.)
             return tp * value
 
         def broadcast(value, src):
@@ -62,7 +69,7 @@ class IntegratedProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             for start in (128, 256):
                 write_f3(root, 'fixture', list(range(start, start+128)), [.5]*128)
-            sparse = NS(method='tree-prophetkv', adatree_v1=True,
+            sparse = NS(method='treekv_qc', adatree_v1=True,
                         scoring_layers=tuple(range(64)), ratio=.05,
                         model=NS(layers=layers, get_input_embeddings=lambda ids: ids.float()[:, None].expand(-1, 2)),
                         prompt_token_ids=tuple(range(640)),
@@ -78,21 +85,29 @@ class IntegratedProbeTests(unittest.TestCase):
                 # Keep only the original probe barrier; routing adds none for
                 # timing or profiling.
                 synchronize.assert_called_once_with()
-        self.assertEqual(scored, [list(map(float, range(400, 640)))] * 64)
+        self.assertEqual(scored, [list(map(float, range(400, 640))), [400.]] * 64)
         self.assertEqual(sinks, [list(range(128, 132)) + list(range(256, 260))] * 64)
-        self.assertEqual(reductions, [(384,), (2, 256)])
+        self.assertEqual(reductions, [(384,), (2, 256), (384,)])
         self.assertEqual(len(aligned), 64)
         self.assertEqual(sparse.ratio, .20)
         self.assertEqual(len(selected), 51)
         self.assertTrue(set(range(128, 132)) | set(range(256, 260)) <= set(selected.tolist()))
         route, selection = sparse.selection_diagnostics
         self.assertEqual(route['kind'], 'adatree_v1')
-        self.assertEqual(route['action'], 'tree-prophetkv-20')
+        self.assertEqual(route['action'], 'treekv_qc-20')
         self.assertEqual(route['features'], {'spatial64_L17': .25, 'spatial64_L43': .5})
         self.assertTrue(route['feature_mask_only'])
         self.assertEqual(route['independent_probes'], 0)
         self.assertEqual(selection['kind'], 'prophetkv_selection')
         self.assertEqual(selection['ratio'], .20)
+        self.assertEqual(selection['selection_method'], 'treekv_qc')
+        self.assertEqual(selection['score_rule'], 'mean_reader_minus_first_reader_clamped')
+        # Clipping BEFORE TP averaging would incorrectly give nonzero scores
+        # before position 320 on TP2. Routing above still uses native means.
+        expected = torch.zeros(256)
+        expected[320-128:] = ((62/64 + tp - 1) - .5) / tp
+        torch.testing.assert_close(selection['scores'], expected)
+        self.assertEqual(selected.tolist(), [*range(128,132), *range(256,260), *range(320,363)])
         self.assertFalse(any('seconds' in key or 'warning' in key or 'overhead' in key for key in route))
         self.assertNotIn('native_probe_seconds', selection)
         self.assertGreaterEqual(selection['probe_seconds'], 0)

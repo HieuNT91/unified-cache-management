@@ -88,19 +88,24 @@ def route_adatree(sparse, layers, eligible, bounds, group):
         kind='adatree_v1', schema=protocol_for(chunk_size), chunk_size=chunk_size,
         request_id=sparse.request.request_id,
         features=dict(zip(feature_names(chunk_size), feature_values)),
-        action=f'tree-prophetkv-{percent_value}', ratio=sparse.ratio,
+        action=f'{METHOD}-{percent_value}', ratio=sparse.ratio,
         independent_probes=0, feature_mask_only=True))
 
 
-def tree_selection(sparse, scores, bounds, *, layers=()):
+def tree_selection(sparse, scores, bounds, *, layers=(), null_scores=None):
     from vllm.distributed import tensor_model_parallel_all_reduce, get_tp_group
     from .tree_selection import select_tree
     started = time.perf_counter()
     group = get_tp_group()
     scores = tensor_model_parallel_all_reduce(scores) / group.world_size
-    eligible = scores[bounds[1]:]
     if getattr(sparse, 'adatree_v1', False):
-        route_adatree(sparse, layers, eligible, bounds, group)
+        route_adatree(sparse, layers, scores[bounds[1]:], bounds, group)
+    # TreeKV-QC averages both reader populations over all layers and TP
+    # heads before clipping. The first question row is the null reader.
+    if null_scores is not None:
+        null_scores = tensor_model_parallel_all_reduce(null_scores) / group.world_size
+        scores = (scores - null_scores).clamp_min_(0)
+    eligible = scores[bounds[1]:]
     config = sparse.tree_f3_config
     links = []
     for a, z in zip(bounds[1:-2], bounds[2:-1]):
@@ -110,7 +115,8 @@ def tree_selection(sparse, scores, bounds, *, layers=()):
     if group.world_size > 1:
         selected = group.broadcast(selected, src=0)
     count, forced = budget(bounds, sparse.ratio)
-    return eligible, selected, dict(selection_method=METHOD, tree_protocol=PROTOCOL,
+    return eligible, selected, dict(selection_method=sparse.method, tree_protocol=PROTOCOL,
+        score_rule='mean_reader_minus_first_reader_clamped' if null_scores is not None else 'mean_reader',
         unit_budget=count, forced=forced, f3_links=links, f3_layers=list(range(16)),
         probe_question_positions=list(range(min(sparse.request.question_positions), bounds[-1])),
         recompute_mask='prefix-fresh-earlier-own-chunk-causal', suffix_mask='prefix-fresh-causal-suffix',

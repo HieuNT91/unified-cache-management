@@ -83,6 +83,7 @@ class TreeTemporaryStore(TemporaryStore):
 
 
 def configure_sparse(sparse, method, ratio, layers=None, adatree_chunk_size=None):
+    from runner.tree.prophetkv import METHOD as TREEKV_QC
     selected = resolve_layers(method, layers)
     adaptive = method == 'adatree-v1'
     if adaptive:
@@ -100,9 +101,9 @@ def configure_sparse(sparse, method, ratio, layers=None, adatree_chunk_size=None
             or sparse.active or sparse.connector.worker_request_id is not None
             or sparse.connector.store.pending):
         raise RuntimeError('Retire the request before changing the scoring policy')
-    if method in ('tree-prophetkv', 'adatree-v1') and getattr(sparse, 'tree_f3_config', None) is None:
+    if method in ('tree-prophetkv', TREEKV_QC, 'adatree-v1') and getattr(sparse, 'tree_f3_config', None) is None:
         raise ValueError('tree-prophetkv needs a tree-enabled construction engine')
-    sparse.method, sparse.ratio, sparse.scoring_layers = 'tree-prophetkv' if adaptive else method, ratio, selected
+    sparse.method, sparse.ratio, sparse.scoring_layers = TREEKV_QC if adaptive else method, ratio, selected
     sparse.adatree_v1 = adaptive
     if adaptive:
         sparse.adatree_chunk_size = adatree_chunk_size

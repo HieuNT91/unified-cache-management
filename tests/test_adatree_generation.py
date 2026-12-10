@@ -156,7 +156,7 @@ class AdaTreeGenerationTests(unittest.TestCase):
                         patch('runner.corpus.runtime.clean_capture'), \
                         patch.object(generation,'generate',return_value=(output,.1,1.)) as generate, \
                         patch.object(generation,'verify_diagnostics') as verify, \
-                        patch('runner.router.adatree.validate_routing',return_value={'action':'tree-prophetkv-20'}) as routing, \
+                        patch('runner.router.adatree.validate_routing',return_value={'action':'treekv_qc-20'}) as routing, \
                         patch('runner.cache.setups.verify_retired',return_value=[]):
                     record,_=answer(engine,1,baseline=baseline)
                 self.assertIs(generate.call_args.args[1],sample['token_ids'])

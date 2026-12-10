@@ -63,7 +63,8 @@ def verify_diagnostics(workers, sample, method, ratio, tp):
     import math
     if method == 'adatree-v1':
         raise ValueError('AdaTreeV1 requires validate_routing before native TreeKV validation')
-    if method not in ('baseline', 'tree-prophetkv'):
+    from runner.tree.prophetkv import METHOD, validate_selection
+    if method not in ('baseline', 'tree-prophetkv', METHOD):
         raise ValueError('Only baseline and native TreeKV diagnostics are supported')
     if sorted(w['rank'] for w in workers) != list(range(tp)):
         raise RuntimeError('Missing tensor-parallel rank')
@@ -99,8 +100,7 @@ def verify_diagnostics(workers, sample, method, ratio, tp):
         if common_scores is not None and scores != common_scores:
             raise RuntimeError('TP ranks disagree on native attention scores')
         common_scores = scores
-        from runner.tree.prophetkv import validate_selection
-        reference = validate_selection(event, sample, ratio)
+        reference = validate_selection(event, sample, ratio, method)
         tree_evidence = event['f3_links']
         if common_f3 is not None and tree_evidence != common_f3:
             raise RuntimeError('TP ranks disagree on F3 evidence')

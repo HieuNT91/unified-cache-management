@@ -100,13 +100,14 @@ def probe(sparse,positions,embeddings,query_budget=16384):
     suffix_tokens=b[-1]-b[-2]
     device=positions.device
     probe_positions = meta.question_positions
-    tree = sparse.method == 'tree-prophetkv'
+    contrast = sparse.method == 'treekv_qc'
+    tree = contrast or sparse.method == 'tree-prophetkv'
     adatree = getattr(sparse, 'adatree_v1', False)
-    if adatree and not tree:
-        raise RuntimeError('AdaTreeV1 requires the native post-S4 TreeKV probe')
+    if adatree and not contrast:
+        raise RuntimeError('AdaTreev1.3 requires the native TreeKV-QC probe')
     if tree:
         if getattr(sparse, 'router_capture', False) or getattr(sparse, 'gpu_router', None) is not None:
-            raise RuntimeError('tree-prophetkv does not use router capture or routing')
+            raise RuntimeError('TreeKV does not use separate router capture')
         probe_positions = tuple(range(min(meta.question_positions), b[-1]))
     qp=torch.tensor(probe_positions,device=device)-b[-2]
     suffix_positions=positions[-suffix_tokens:]
@@ -117,6 +118,7 @@ def probe(sparse,positions,embeddings,query_budget=16384):
         from .tree_runtime import prepare_sinks, probe_sinks
         pos4, h4, r4 = prepare_sinks(sparse, b, device)
     scores=torch.zeros(b[-2],device=device,dtype=torch.float32)
+    null_scores = torch.zeros_like(scores) if contrast else None
     blocks=sparse.attn_metadata.block_table[0].long()
     cp=torch.arange(b[-2],device=device)
     slots=blocks[cp//64]*64+cp%64
@@ -162,10 +164,11 @@ def probe(sparse,positions,embeddings,query_budget=16384):
                 layer_scores.add_(context_importance(q[indices],ck), alpha=len(indices)/len(qp))
             scores.add_(layer_scores)
             if capture_layers:
-                # Retain the native layer mean directly: it is never modified
-                # after this point. AdaTree adds no second attention pass.
+                # The trained router uses the original reader means.
                 captured.append(layer_scores.detach() if adatree else layer_scores.detach().clone())
             del layer_scores
+            if contrast:
+                null_scores.add_(context_importance(q[qp[:1]], ck))
         if sparse.method == "selective_prophetkv" and i == scoring_layers[-1]:
             del ck,cv,q,k,v
             break
@@ -192,7 +195,9 @@ def probe(sparse,positions,embeddings,query_budget=16384):
     extra = {}
     if tree:
         from .tree_runtime import tree_selection
-        eligible, selected, extra = tree_selection(sparse, scores, b, layers=captured)
+        if contrast:
+            null_scores.div_(len(scoring_layers))
+        eligible, selected, extra = tree_selection(sparse, scores, b, layers=captured, null_scores=null_scores)
     elif gpu_router is None:
         eligible, selected = global_selection(scores, b[1], sparse.ratio)
     else:

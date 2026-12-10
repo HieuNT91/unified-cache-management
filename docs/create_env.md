@@ -47,7 +47,7 @@ PY
 ```
 
 In `config/.env`, set `PYTHON_BIN` to the output of `which python` and set `GPU_UUIDS`.
-Adjust `TP` (1/2/4), `NUMBER_GPUS`, and `GPU_MEMORY_UTILIZATION` in `run.sh` for your machine.
+Set `NUMBER_GPUS` to the number of UUIDs for a custom deployment. Adjust `TP` (1/2/4) and `GPU_MEMORY_UTILIZATION` in `run.sh` for your machine.
 GPU models are unrestricted. CPU offload is disabled; vLLM checks actual KV capacity.
 
 On the current host, the kernel and userspace NVIDIA driver versions differ. Keep

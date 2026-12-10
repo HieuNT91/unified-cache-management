@@ -22,7 +22,7 @@ class ProphetKV(Blend):
         self.adatree_chunk_size=config.kv_transfer_config.kv_connector_extra_config.get('adatree_chunk_size', 4096)
         from .adatree import feature_names
         feature_names(self.adatree_chunk_size)
-        if self.adatree_v1 and (self.method != 'tree-prophetkv' or self.tree_f3_config is None):
+        if self.adatree_v1 and (self.method != 'treekv_qc' or self.tree_f3_config is None):
             raise ValueError('AdaTreeV1 requires the native TreeKV construction and probe')
         self.f3rec=None
         self.ratio=self.blend_config.get('ratio',.2)
@@ -34,7 +34,7 @@ class ProphetKV(Blend):
         self.pending_audit=None
         self.layer_index=0
         self.prefill_state=None
-        if self.method in ('prophetkv','selective_prophetkv','tree-prophetkv'):self.compute_meta={}
+        if self.method in ('prophetkv','selective_prophetkv','tree-prophetkv','treekv_qc'):self.compute_meta={}
 
     def build_sparse_meta(self, scheduler_output, requests, input_batch, attn_metadata):
         self.active=False;self.pending_audit=None;self.layer_index=0
@@ -117,6 +117,11 @@ class ProphetKV(Blend):
             self.prefill_state.select_once(self.coverage_selected.cpu().tolist())
         expected=self.prefill_state.step(self.step_start,self.step_end-self.step_start)
         self.step_positions=torch.tensor(expected,device=positions.device,dtype=positions.dtype)
+        if getattr(self, 'method', None) in ('tree-prophetkv', 'treekv_qc'):
+            from .tree_attention import rmask_plan, suffix_plan
+            b = self.request.boundaries
+            self.tree_mask_plans = (rmask_plan(self.step_positions, b, self.coverage_selected, self.step_end),
+                                    suffix_plan(self.step_positions, b, self.coverage_selected))
         if not torch.equal(positions,torch.arange(self.step_start,self.step_end,device=positions.device)):
             raise RuntimeError('Scheduled positions changed')
         mask=torch.isin(positions,self.step_positions)
@@ -160,7 +165,7 @@ class ProphetKV(Blend):
             for name in ('request','req','prompt_token_ids','prompt_blocks','coverage_selected',
                          'step_positions','full_slots','prefix_blocks','current_positions',
                          'fusion_positions','fusion_slots','fusion_zero','fusion_q_len',
-                         'fusion_k_len','skipped_slots','attn_metadata'):
+                         'fusion_k_len','skipped_slots','attn_metadata','tree_mask_plans'):
                 setattr(self,name,None)
         if hasattr(self,'connector'):
             self.connector.retire_worker_request(request_id)
