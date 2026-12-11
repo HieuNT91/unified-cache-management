@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -52,15 +53,72 @@ class TreeQCCollectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'parameters differ'):
                 collection.adopt(args)
 
+    def test_4096_runs_fresh_baseline_then_all_qc_rates(self):
+        from runner.output_budget import GREEDY_4096_PROTOCOL
+        from runner.thinking_budget import BudgetState, KEY
+        for dataset in ('ruler', 'longbench-v2'):
+            with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as tmp:
+                args = fixture(Path(tmp), dataset)
+                args.tree_method = QC_METHOD
+                args.greedy_4096 = True
+                args.answers_per_question = 1
+                args.percentages = [5, 10, 20, 40, 60, 70]
+                with patch('scripts.router_control.code_hashes', return_value={}):
+                    collection.adopt(args)
+                protocol, rows = collection.stage(args.root, 'tree')
+                cases = ['nocache', *[f'treekv_qc-{p}' for p in args.percentages]]
+                self.assertEqual(list(inventory(protocol)), cases)
+                self.assertEqual(protocol['phase_order'], ['baseline', 'cached'])
+                self.assertEqual(protocol['answer_seeds'], [0])
+                self.assertNotIn('baseline_source', protocol)
+                plan = collection.load(args.root)[1]
+                self.assertEqual((plan['baseline_answers'], plan['answers']), (len(rows), 7*len(rows)))
+                from runner.setups import atomic_json
+                from test_baseline_breakdown import commit
+                stage = args.root/'tree'
+                atomic_json(stage/'sessions/init/initialization.json', dict(validated=True, engine_config={}))
+                for case in cases:
+                    commit((stage, protocol, rows), case)
+                for matched in (True, False):
+                    overall = report(args.root, matched)[1]['overall']
+                    self.assertEqual(list(overall), cases)
+                    self.assertTrue(all(summary['completed'] == 1 for summary in overall.values()))
+                policy = rows[0][KEY]
+                self.assertEqual(policy['protocol'], GREEDY_4096_PROTOCOL)
+                self.assertEqual((policy['thinking_cap'], policy['output_reserve'], policy['sampling']['temperature']),
+                                 (4096, 5120, 0.0))
+                prepared = json.loads((args.prepared/rows[0]['prepared']).read_text())
+                self.assertEqual(prepared[KEY]['thinking_cap'], 15000)
+                state = BudgetState(policy)
+                output = [65]*4095
+                self.assertIsNone(state.consume(output).forced_next())
+                output.append(65)
+                self.assertEqual(state.consume(output).forced_next(), policy['close_id'])
+                output.extend([policy['close_id'], *policy['transition_ids'], *policy['prefix_ids']])
+                output.extend([65]*(5120-len(output)))
+                self.assertEqual(state.consume(output).phase, 'done')
+                args.greedy_4096 = False
+                args.greedy_2048 = True
+                with self.assertRaisesRegex(ValueError, 'parameters differ'):
+                    collection.adopt(args)
+
     def test_server_entry_points(self):
         script = Path(__file__).resolve().parents[1]/'scripts/launcher/treekv_qc_greedy.sh'
         for server in ('a800', 'l20'):
-            def call(*command):
+            def call(*command, flags=()):
                 return subprocess.check_output(
-                    ['bash', str(script), server, *command],
+                    ['bash', str(script), *flags, server, *command],
                     env=dict(PATH=os.environ['PATH'], PYTHON_BIN='/bin/echo',
                              PREPARED_DIR='/test-prepared'), text=True).split()
             with self.subTest(server=server):
+                flags = ('--thinking-4096',)
+                longer = call('start', flags=flags)
+                self.assertIn('--greedy-4096', longer)
+                self.assertNotIn('--baseline-source', longer)
+                for key in ('--root', '--cache-root'):
+                    self.assertIn('greedy4096-total5120', longer[longer.index(key)+1])
+                for command in [('status',), ('status','same','count')]:
+                    self.assertEqual(call(*command, flags=flags)[1], longer[longer.index('--root')+1])
                 args = call('start')
                 self.assertEqual(args[1], 'start')
                 self.assertEqual(args[args.index('--tree-method')+1], QC_METHOD)

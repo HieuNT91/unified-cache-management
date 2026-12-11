@@ -19,7 +19,7 @@ from runner.tree_collection import SCHEMA, RATIOS, actions, inventory, phases, s
 from runner.tree_prophetkv import METHOD, QC_METHOD, TREE_METHODS, budget, protocol_for as tree_protocol_for
 from runner.tree_profiles import validate
 from runner.thinking_budget import KEY
-from runner.output_budget import GREEDY_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, greedy_policy, RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
+from runner.output_budget import GREEDY_CAPS, GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, greedy_policy, RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
 from scripts.collection_v3 import declaration, seeds, answer_metrics
 from scripts import longbench_a800_control as control
 from scripts.longbench_a800_data import read, freeze
@@ -134,6 +134,8 @@ def adopt(args):
     chunk_size(settings)
     if getattr(args, 'greedy_2048', False):
         settings['generation_protocol'] = GREEDY_PROTOCOL
+    elif getattr(args, 'greedy_4096', False):
+        settings['generation_protocol'] = GREEDY_4096_PROTOCOL
     settings['phase_order'] = phases(settings)
     if local:
         settings.update(local_validation=True, validation_prompt_ids=selected)
@@ -202,7 +204,7 @@ def adopt(args):
                 raise ValueError(f'{row["id"]} at {definition["id"]}: {error}') from error
         value = dict(row, ordinal=sample['source_row'], sha256=digest, dataset=args.dataset,
                      input_tokens=len(sample['token_ids']), evaluation_protocol=sample['evaluation_protocol'],
-                     **{KEY: greedy_policy(sample[KEY]) if settings['generation_protocol'] == GREEDY_PROTOCOL else sample[KEY]})
+                     **{KEY: greedy_policy(sample[KEY], settings['generation_protocol']) if settings['generation_protocol'] in GREEDY_CAPS else sample[KEY]})
         if not ruler:
             metadata = sample['source_metadata']
             if (metadata['length'] not in ('short', 'medium', 'long')
@@ -354,7 +356,9 @@ def main():
     p.add_argument('--answers-per-question', type=int, default=1)
     p.add_argument('--answer-seeds', type=int, nargs='+',
                    help='LongBench tree only: distinct ascending seeds from prepared provenance; count must match answers-per-question')
-    p.add_argument('--greedy-2048', action='store_true', help='Measure fresh baseline and tree answers, greedy decoding, 2048 thinking / 3000 total')
+    generation = p.add_mutually_exclusive_group()
+    generation.add_argument('--greedy-4096', action='store_true', help='Fresh no-cache and tree answers, greedy decoding, 4096 thinking / 5120 total')
+    generation.add_argument('--greedy-2048', action='store_true', help='Measure fresh baseline and tree answers, greedy decoding, 2048 thinking / 3000 total')
     p.add_argument('--tree-method', choices=TREE_METHODS, default=METHOD)
     p.add_argument('--baseline-source', type=Path, help='Existing greedy run to read for no-cache comparisons')
     p.add_argument('--kv-chunk-size', type=int, choices=(512, 1024, 2048, 4096),

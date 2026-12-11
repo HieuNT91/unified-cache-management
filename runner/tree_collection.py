@@ -37,7 +37,9 @@ def actions(percentages, method=METHOD):
 
 
 def phases(protocol):
-    from runner.output_budget import GREEDY_PROTOCOL
+    from runner.output_budget import GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL
+    if protocol.get('generation_protocol') == GREEDY_4096_PROTOCOL:
+        return ['baseline', 'cached']
     if protocol.get('tree_method') == QC_METHOD:
         return ['cached']
     return ['baseline', 'cached'] if protocol.get('generation_protocol') == GREEDY_PROTOCOL else ['cached']

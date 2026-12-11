@@ -59,7 +59,7 @@ def commit(stage, case, i=0, seed=0, score=1., ttft=2., token_hash='a'*64):
         answer_validation=protocol['answer_validation'], num_cached_tokens=0 if case=='nocache' else 320,
         retirement=[dict(rank=r,quiescent=True,transfers={'pending':0},request_bookkeeping=0) for r in range(2)],
         accuracy=score, subtask=row['subtask'], scoring=row['scoring'], prediction='A', output_cap_reached=False,
-        output_token_ids=tokens, max_output_tokens=16384,
+        output_token_ids=tokens, max_output_tokens=p['output_reserve'],
         timings=dict(ttft_seconds=ttft,first_answer_content_seconds=ttft+.1), **{KEY:p})
     record.update(OutputAnalyzer(Tokenizer()).analyze(tokens,[],True),
                   **BudgetState(p).consume(tokens).metrics(Tokenizer()))

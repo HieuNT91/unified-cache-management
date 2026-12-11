@@ -9,14 +9,20 @@ OUTPUT_CAP = 16384
 GREEDY_PROTOCOL = 'qwen3-thinking-2048-total3000-greedy-v1'
 GREEDY_THINKING_CAP = 2048
 GREEDY_OUTPUT_CAP = 3000
-TOTAL_PROTOCOLS = (PROTOCOL, GREEDY_PROTOCOL)
+GREEDY_4096_PROTOCOL = 'qwen3-thinking-4096-total5120-greedy-v1'
+GREEDY_CAPS = {
+    GREEDY_PROTOCOL: (GREEDY_THINKING_CAP, GREEDY_OUTPUT_CAP),
+    GREEDY_4096_PROTOCOL: (4096, 5120),
+}
+TOTAL_PROTOCOLS = (PROTOCOL, *GREEDY_CAPS)
 
 
-def greedy_policy(prepared):
+def greedy_policy(prepared, protocol=GREEDY_PROTOCOL):
     if validate_policy(prepared)['protocol'] != PROTOCOL:
         raise ValueError('Expected original collection v3 prepared policy')
-    return validate_policy(dict(prepared, protocol=GREEDY_PROTOCOL, thinking_cap=GREEDY_THINKING_CAP,
-                                output_reserve=GREEDY_OUTPUT_CAP, sampling=dict(prepared['sampling'], temperature=0.0)))
+    thinking_cap, output_cap = GREEDY_CAPS[protocol]
+    return validate_policy(dict(prepared, protocol=protocol, thinking_cap=thinking_cap,
+                                output_reserve=output_cap, sampling=dict(prepared['sampling'], temperature=0.0)))
 
 
 def make_policy(tokenizer, prefix='', opening_in_prompt=False):
@@ -38,8 +44,8 @@ def make_policy(tokenizer, prefix='', opening_in_prompt=False):
 
 def validate_policy(p):
     from runner.thinking_budget import SAMPLING
-    greedy = p.get('protocol') == GREEDY_PROTOCOL
-    cap, reserve = (GREEDY_THINKING_CAP, GREEDY_OUTPUT_CAP) if greedy else (THINKING_CAP, OUTPUT_CAP)
+    greedy = p.get('protocol') in GREEDY_CAPS
+    cap, reserve = GREEDY_CAPS.get(p.get('protocol'), (THINKING_CAP, OUTPUT_CAP))
     sampling = {k: v for k, v in SAMPLING.items() if k != 'seed'}
     if greedy:
         sampling['temperature'] = 0.0

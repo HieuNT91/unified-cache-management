@@ -121,10 +121,10 @@ class Engine:
         if file_hash(Path(self.protocol['prepared'])/row['prepared'])!=row['sha256']:raise ValueError('Input changed')
         if self.sample['model_config_sha256']!=file_hash(Path(self.protocol['model'])/'config.json'):
             raise ValueError('Prepared model mismatch')
-        from runner.output_budget import GREEDY_PROTOCOL, greedy_policy
-        if self.protocol.get('generation_protocol') == GREEDY_PROTOCOL:
+        from runner.output_budget import GREEDY_CAPS, greedy_policy
+        if self.protocol.get('generation_protocol') in GREEDY_CAPS:
             from runner.thinking_budget import KEY
-            effective = greedy_policy(self.sample[KEY])
+            effective = greedy_policy(self.sample[KEY], self.protocol['generation_protocol'])
             if effective != row[KEY]:
                 raise ValueError('Runtime generation policy differs from adopted row')
             self.sample = dict(self.sample, max_output_tokens=effective['output_reserve'], **{KEY: effective})
