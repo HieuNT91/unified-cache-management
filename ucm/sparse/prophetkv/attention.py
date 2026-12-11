@@ -104,9 +104,15 @@ def rmask_plan(positions, bounds, recomputed, kv_rows):
     kv_len = p[q_start + counts - 1] - kv_start + 1
     i32 = lambda x: torch.as_tensor(x, device=dev).to(torch.int32)
     n = len(rows)
-    return dict(rows=rows, compact=compact, n=n, max_rows=int(counts.max()),
+    # Positions are sorted, so the context rows are normally the first n rows of
+    # the step and can be read and written as slices instead of copies.
+    prefix = int(rows[-1]) == n - 1
+    return dict(rows=slice(0, n) if prefix else rows, compact=compact, n=n, max_rows=int(counts.max()),
                 a=(i32([0]), i32([n]), i32([0]), i32([len(compact)]), q_pos_a),
                 b=(i32(q_start), i32(counts), i32(kv_start), i32(kv_len), p - bc))
+
+
+MERGE_ROWS = 1024
 
 
 def rmask_attention(query, k, v, plan, scale, out):
@@ -115,15 +121,24 @@ def rmask_attention(query, k, v, plan, scale, out):
     if plan is None:
         return
     rows, n = plan['rows'], plan['n']
-    q = query[rows].contiguous()
-    o_a, o_b = torch.empty_like(q), torch.empty_like(q)
+    q = query[rows].contiguous()  # a view when rows is a slice
+    o_a = torch.empty_like(q)
     l_a = torch.empty(n, q.shape[1], device=q.device, dtype=torch.float32); l_b = torch.empty_like(l_a)
     idx = plan['compact']
     fwd(q, k[idx], v[idx], o_a, *plan['a'], n, is_causal=True, sm_scale=scale, config=tile_config(n), lse=l_a)
+    o_b = torch.empty_like(q)  # after pass A has released its K/V gather
     fwd(q, k, v, o_b, *plan['b'], plan['max_rows'], is_causal=True, sm_scale=scale,
         config=tile_config(plan['max_rows']), lse=l_b)
-    m = torch.maximum(l_a, l_b); w_a = (l_a - m).exp()[..., None]; w_b = (l_b - m).exp()[..., None]
-    out.view(len(query), *q.shape[1:])[rows] = ((o_a.float() * w_a + o_b.float() * w_b) / (w_a + w_b)).to(out.dtype)
+    del q
+    m = torch.maximum(l_a, l_b); w_a = (l_a - m).exp(); w_b = (l_b - m).exp()
+    view = out.view(len(query), *o_a.shape[1:])
+    # Element-wise, so merging in row blocks is bit-identical to one merge; it
+    # bounds the FP32 temporaries (a whole 16K-row step is 256 MiB each).
+    for s in range(0, n, MERGE_ROWS):
+        e = min(s + MERGE_ROWS, n)
+        a, b = w_a[s:e, :, None], w_b[s:e, :, None]
+        view[slice(s, e) if isinstance(rows, slice) else rows[s:e]] = (
+            (o_a[s:e].float() * a + o_b[s:e].float() * b) / (a + b)).to(out.dtype)
 
 
 def is_contiguous_suffix(positions, length):
