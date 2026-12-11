@@ -5,6 +5,7 @@ both ProphetKV and CacheBlend prefill attention are replaced. Decode retains
 the installed backend. Paged K/V gathers and kernel work are inside TTFT.
 """
 import torch
+from runner.tree_prophetkv import QC_METHOD, TREE_METHODS
 
 DEFAULT_POSITION_ATTENTION_KERNEL = 'fa2-ragged-v1'
 
@@ -84,7 +85,8 @@ def install(layer, sparse):
         k_cache,v_cache=kv_cache.unbind(0)
         kernel_name = getattr(sparse, 'position_attention_kernel', DEFAULT_POSITION_ATTENTION_KERNEL)
         use_fa2 = kernel_name == '_ragged_positions_fa2_kernel'
-        tree = getattr(sparse, 'method', None) == 'tree-prophetkv'
+        method = getattr(sparse, 'method', None)
+        tree = method in TREE_METHODS
         if contiguous and not use_fa2 and not tree:
             # Native bottom-right causality is correct only for an actual,
             # contiguous suffix in original positions. This includes 0/100%
@@ -98,7 +100,10 @@ def install(layer, sparse):
             slots=sparse.fusion_slots
             k=k_cache[slots//sparse.block_size,slots%sparse.block_size]
             v=v_cache[slots//sparse.block_size,slots%sparse.block_size]
-        if tree:
+        if method == QC_METHOD:
+            from .qc_attention import apply_masks
+            apply_masks(sparse, query, k, v, impl.scale, output)
+        elif tree:
             from .tree_attention import rmask_attention, masked_suffix_attention
             bounds = sparse.request.boundaries
             rmask_attention(query, k, v, sparse.fusion_positions, bounds,
@@ -123,7 +128,7 @@ def install(layer, sparse):
             event=sparse.pending_audit[-1]
             event.update(causal_attention_verified=passed,causal_audit_queries=len(indices),
                 causal_audit_heads=query.shape[1],causal_attention_max_abs_error=error.max(),
-                attention_backend='tree-prophetkv-masked' if tree else 'ragged_positions_fa2' if (use_fa2 or
+                attention_backend=(method + '-masked') if tree else 'ragged_positions_fa2' if (use_fa2 or
                     (not contiguous and kernel_name == DEFAULT_POSITION_ATTENTION_KERNEL))
                     else 'native_verified_contiguous_suffix' if contiguous else 'authors_position_causal_triton')
             if not passed:

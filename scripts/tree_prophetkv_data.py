@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run only tree-prophetkv on manually copied, immutable thinking inputs."""
+"""Run a selected tree method on immutable prepared thinking inputs."""
 import argparse
 import fcntl
 import json
@@ -16,7 +16,7 @@ from runner.corpus import relative
 from runner.corpus_records import accepted, NATIVE_ANSWER_VALIDATION
 from runner.setups import atomic_json, file_hash, fingerprint
 from runner.tree_collection import SCHEMA, RATIOS, actions, inventory, phases, scheduled_actions
-from runner.tree_prophetkv import PROTOCOL, budget
+from runner.tree_prophetkv import METHOD, QC_METHOD, TREE_METHODS, budget, protocol_for as tree_protocol_for
 from runner.tree_profiles import validate
 from runner.thinking_budget import KEY
 from runner.output_budget import GREEDY_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, greedy_policy, RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
@@ -100,9 +100,10 @@ def adopt(args):
         raise ValueError('Expected RULER/LongBench v2, TP2 and preparation seed42')
     if type(args.samples_per_task) is not int or args.samples_per_task < 1:
         raise ValueError('Expected a positive RULER sample count')
-    definitions = actions(args.percentages)
+    method = getattr(args, 'tree_method', METHOD)
+    definitions = actions(args.percentages, method)
     groups = control.resolve_groups(args.devices, 4 if local else 10 if ruler else 4, tp=tp, query_inventory=False)
-    settings = dict(schema=SCHEMA, dataset=args.dataset, tree_protocol=PROTOCOL,
+    settings = dict(schema=SCHEMA, dataset=args.dataset, tree_protocol=tree_protocol_for(method),
         execution_profile='ruler-thinking' if ruler else 'longbench-v2',
         evaluation_protocol=RULER_PROTOCOL if ruler else LONGBENCH_PROTOCOL,
         model=str(args.model), prepared=str(args.prepared), cache_root=str(args.cache_root),
@@ -110,6 +111,17 @@ def adopt(args):
         samples_per_task=args.samples_per_task if ruler else None, seed=42,
         percentages=args.percentages, watchdog_seconds=7200,
         **declaration(args.dataset, args.answers_per_question, thinking=True))
+    if method != METHOD:
+        settings['tree_method'] = method
+    baseline_source = getattr(args, 'baseline_source', None)
+    if baseline_source is not None:
+        if method != QC_METHOD or not getattr(args, 'greedy_2048', False):
+            raise ValueError('An external baseline requires a greedy TreeKV-QC run')
+        for path in (args.root, args.cache_root):
+            if path == baseline_source or path in baseline_source.parents or baseline_source in path.parents:
+                raise ValueError('QC result and cache directories must be separate from the baseline source')
+        settings['baseline_source'] = str(baseline_source)
+        settings['baseline_plan_sha256'] = file_hash(baseline_source/'plan.json')
     selected_seeds = getattr(args, 'answer_seeds', None)
     if selected_seeds is not None:
         if ruler:
@@ -128,7 +140,7 @@ def adopt(args):
     if (args.root/'settings.json').exists():
         old, _, _ = load(args.root)
         if (any(old.get(k) != v for k, v in settings.items())
-                or old.get('kv_chunk_size') != settings.get('kv_chunk_size')):
+                or any(old.get(k) != settings.get(k) for k in ('kv_chunk_size', 'baseline_source'))):
             raise ValueError('Existing run parameters differ; use its original env or fresh paths')
         return
     protect_paths(args.root, args.prepared, args.cache_root, args.model)
@@ -200,6 +212,10 @@ def adopt(args):
         rows.append(value)
     validate_rows(settings, rows)
     rows.sort(key=lambda r: (r['ordinal'], r['subtask']))
+    if baseline_source is not None:
+        from scripts.experiment_task_breakdown import baseline_metadata
+        # Check the existing no-cache cohort before scheduling any QC answers.
+        baseline_metadata(baseline_source, settings, rows, settings, {})
     if file_hash(receipt_path) != receipt_hash or file_hash(args.prepared/'manifest.jsonl') != manifest_hash:
         raise ValueError('Prepared receipts changed during adoption')
     settings['code'] = code_hashes()  # provenance; resume accepts source updates
@@ -339,6 +355,8 @@ def main():
     p.add_argument('--answer-seeds', type=int, nargs='+',
                    help='LongBench tree only: distinct ascending seeds from prepared provenance; count must match answers-per-question')
     p.add_argument('--greedy-2048', action='store_true', help='Measure fresh baseline and tree answers, greedy decoding, 2048 thinking / 3000 total')
+    p.add_argument('--tree-method', choices=TREE_METHODS, default=METHOD)
+    p.add_argument('--baseline-source', type=Path, help='Existing greedy run to read for no-cache comparisons')
     p.add_argument('--kv-chunk-size', type=int, choices=(512, 1024, 2048, 4096),
                    help='Derive runtime chunk boundaries from unchanged prepared tokens; requires a new experiment')
     p.add_argument('--percentages', type=int, nargs='+', default=list(RATIOS))

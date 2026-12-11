@@ -1,4 +1,5 @@
 """Policies for a bounded, prompt-at-a-time cache sweep (CPU importable)."""
+from runner.tree_prophetkv import TREE_METHODS
 from ucm.sparse.prophetkv.lifecycle import TrackedStore, RepeatedLoad
 from ucm.sparse.prophetkv.layers import resolve_layers
 
@@ -91,7 +92,7 @@ def configure_sparse(sparse, method, ratio, layers=None):
             or sparse.active or sparse.connector.worker_request_id is not None
             or sparse.connector.store.pending):
         raise RuntimeError('Retire the request before changing the scoring policy')
-    if method == 'tree-prophetkv' and getattr(sparse, 'tree_f3_config', None) is None:
+    if method in TREE_METHODS and getattr(sparse, 'tree_f3_config', None) is None:
         raise ValueError('tree-prophetkv needs a tree-enabled construction engine')
     sparse.method, sparse.ratio, sparse.scoring_layers = method, ratio, selected
     return dict(method=method, ratio=ratio, scoring_layers=list(selected))

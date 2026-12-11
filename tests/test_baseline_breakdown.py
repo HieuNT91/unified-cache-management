@@ -94,6 +94,44 @@ class BaselineBreakdownTests(unittest.TestCase):
                     self.assertIn('| nocache | 1/',result.stdout)
                 self.assertEqual(pins,{p:(file_hash(p),p.stat().st_mtime_ns) for p in pins})
 
+    def test_external_baseline_full_and_matched_use_seed_zero(self):
+        from runner.tree_prophetkv import QC_METHOD
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)/'qc'
+            target, baseline = fixture(base, dataset='longbench-v2')
+            original = Path(temp)/'original-greedy'
+            (base/'baseline-source').rename(original)
+            baseline = (original/baseline[0].name, baseline[1], baseline[2])
+            source_pin = file_hash(original/'plan.json')
+            settings = dict(report.read(base/'settings.json'), baseline_source=str(original),
+                            baseline_plan_sha256=source_pin, answers_per_question=1, answer_seeds=[0])
+            atomic_json(base/'settings.json', settings)
+            plan = dict(report.read(base/'plan.json'), settings_sha256=file_hash(base/'settings.json'))
+            atomic_json(base/'plan.json', plan)
+            definitions = actions([5, 20], QC_METHOD)
+            cases = [d['id'] for d in definitions]
+            protocol = dict(target[1], **settings)
+            protocol.update(actions=definitions, scheduled_actions=cases, plan_sha256=fingerprint(plan))
+            atomic_json(target[0]/'protocol.json', protocol)
+            target = (target[0], protocol, target[2])
+            commit(baseline, 'nocache', i=0, seed=0, ttft=4.)
+            commit(baseline, 'nocache', i=1, seed=0, ttft=8.)
+            commit(baseline, 'nocache', i=0, seed=1, ttft=999.)
+            for case in cases:
+                commit(target, case, i=0)
+            full = report.report(base)[1]['overall']
+            matched = report.report(base, same_count=True)[1]['overall']
+            self.assertEqual((full['nocache']['completed'], full['nocache']['mean_ttft_seconds']), (2, 6.))
+            self.assertEqual((matched['nocache']['completed'], matched['nocache']['mean_ttft_seconds']), (1, 4.))
+            for case in cases:
+                self.assertEqual(matched[case]['completed'], 1)
+            # A replacement, internally consistent baseline is still the wrong configured run.
+            baseline_plan = dict(report.read(original/'plan.json'), changed=True)
+            atomic_json(original/'plan.json', baseline_plan)
+            atomic_json(baseline[0]/'protocol.json', dict(baseline[1], plan_sha256=fingerprint(baseline_plan)))
+            with self.assertRaisesRegex(ValueError, 'Baseline plan differs'):
+                report.report(base)
+
     def test_mismatched_source_identity_rejected_even_with_equal_ids_and_counts(self):
         for field in ('sha256','subtask','references','evaluation_protocol',KEY):
             with self.subTest(field=field),tempfile.TemporaryDirectory() as temp:

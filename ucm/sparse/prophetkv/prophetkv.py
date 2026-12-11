@@ -28,7 +28,7 @@ class ProphetKV(Blend):
         self.pending_audit=None
         self.layer_index=0
         self.prefill_state=None
-        if self.method in ('prophetkv','selective_prophetkv','last_traj_4','last_traj_4f','query_traj_4f','tree-prophetkv'):self.compute_meta={}
+        if self.method in ('prophetkv','selective_prophetkv','last_traj_4','last_traj_4f','query_traj_4f','tree-prophetkv', 'treekv_qc'):self.compute_meta={}
 
     def build_sparse_meta(self, scheduler_output, requests, input_batch, attn_metadata):
         self.active=False;self.pending_audit=None;self.layer_index=0
@@ -156,7 +156,7 @@ class ProphetKV(Blend):
             self.layer_index=0
             self.blend_req_metas.requests.clear()
             for name in ('request','req','prompt_token_ids','prompt_blocks','coverage_selected',
-                         'step_positions','full_slots','prefix_blocks','current_positions',
+                         'step_positions','full_slots','prefix_blocks','current_positions','_qc_mask_plans',
                          'fusion_positions','fusion_slots','fusion_zero','fusion_q_len',
                          'fusion_k_len','skipped_slots','attn_metadata'):
                 setattr(self,name,None)

@@ -1,4 +1,5 @@
 """Worker RPCs for corpus capture, separate from the frozen router action schema."""
+from runner.tree_prophetkv import TREE_METHODS
 import os
 import time
 from pathlib import Path
@@ -91,7 +92,7 @@ def tree_mode(worker,request_id,definition,capture=False,head_layers=()):
     if naive and (definition != ACTION or capture or head_layers):
         raise ValueError('Invalid naive reuse action')
     if is_dense_request(request_id)!=dense or (capture and definition['ratio']!=.01):raise ValueError('Invalid tree request tag/probe')
-    trajectory=definition['method'] in ('last_traj_4','last_traj_4f','query_traj_4f','tree-prophetkv')
+    trajectory=definition['method'] in ('last_traj_4','last_traj_4f','query_traj_4f',*TREE_METHODS)
     if trajectory and (capture or head_layers):
         raise ValueError(definition['method']+' does not support independent feature capture')
     configure(worker,definition['method'] if trajectory else 'prophetkv',.01 if definition['ratio'] is None else definition['ratio'])

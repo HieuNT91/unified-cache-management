@@ -1,7 +1,8 @@
 """Shared clean method configuration; importable without CUDA."""
+from runner.tree_prophetkv import TREE_METHODS
 from ucm.sparse.prophetkv.layers import resolve_layers
 
-METHODS = ('baseline', 'prophetkv', 'selective_prophetkv', 'router', 'last_traj_4', 'last_traj_4f', 'query_traj_4f', 'tree-prophetkv')
+METHODS = ('baseline', 'prophetkv', 'selective_prophetkv', 'router', 'last_traj_4', 'last_traj_4f', 'query_traj_4f', *TREE_METHODS)
 WINDOW = 131072
 PREFILL_BUDGET = 16384
 ROPE = dict(rope_type='yarn', factor=4.0, original_max_position_embeddings=32768)
@@ -60,7 +61,7 @@ def engine_config(model, method, ratio=None, layers=None, count=None, tp=4,
                     ucm_connector_config=dict(storage_backends=str(cache_dir),
                         use_direct=False, timeout_ms=120000))],
                 ucm_sparse_config={'ProphetKV': sparse, 'Blend': sparse}))
-    if method == 'tree-prophetkv':
+    if method in TREE_METHODS:
         from pathlib import Path
         from runner.tree_prophetkv import PROTOCOL
         if persistent is not None and persistent.get('tree_protocol') != PROTOCOL:

@@ -6,30 +6,10 @@ production attention path; dense_reference is for small audit queries only.
 import torch
 
 def masked_suffix_attention(query,k,v,positions,bounds,allowed,scale,out):
-    """Prompt-suffix query rows (positions >= ctx) attend only the context keys in `allowed`
-    (chunk 0 + recomputed positions) and the causal suffix; reused (stale) context keys are hidden, so the question
-    is encoded on a consistent context. Rows < ctx keep the output already in `out`. Two varlen FlashAttention
-    calls merged by log-sum-exp. k/v: [step_end, Hkv, D] in original positions."""
-    from vllm.vllm_flash_attn import flash_attn_varlen_func
-    ctx=int(bounds[-2])
-    rows=torch.nonzero(positions>=ctx)[:,0]
-    if len(rows)==0:
-        return
-    a,z=int(positions[rows[0]]),int(positions[rows[-1]])+1
-    if z-a!=len(rows):
-        raise RuntimeError('Masked suffix rows must be contiguous')
-    q=query[rows]  # [rows, H, D]
-    def run(kk,vv,causal):
-        cq=torch.tensor([0,len(q)],device=q.device,dtype=torch.int32); ck=torch.tensor([0,len(kk)],device=q.device,dtype=torch.int32)
-        return flash_attn_varlen_func(q,kk,vv,max_seqlen_q=len(q),cu_seqlens_q=cq,max_seqlen_k=len(kk),cu_seqlens_k=ck,
-                                      softmax_scale=scale,causal=causal,return_softmax_lse=True)
-    oA,lA=run(k[allowed],v[allowed],False)
-    oB,lB=run(k[ctx:z],v[ctx:z],True)
-    lA=lA.transpose(0,1)[...,None].float(); lB=lB.transpose(0,1)[...,None].float()
-    m=torch.maximum(lA,lB); wA=(lA-m).exp(); wB=(lB-m).exp()
-    merged=((oA.float()*wA+oB.float()*wB)/(wA+wB)).to(out.dtype)
-    o=out.view(len(query),*q.shape[1:])
-    o[rows]=merged
+    """Attend the allowed context and causal suffix for this step's suffix rows."""
+    from .qc_attention import suffix_plan, masked_suffix_attention as attend_suffix
+    plan = suffix_plan(positions, bounds, allowed)
+    attend_suffix(query, k, v, plan, scale, out)
 
 def rmask_attention(query,k,v,positions,bounds,recomputed,scale,out, *, sparse=None):
     """A recomputed context row at position p in chunk c attends only KV that is valid for it: chunk 0

@@ -3,7 +3,7 @@ import math
 import time
 import torch
 
-from runner.tree_prophetkv import METHOD, PROTOCOL, budget, read_f3, write_f3
+from runner.tree_prophetkv import QC_METHOD, QC_SOURCE_COMMIT, protocol_for, budget, read_f3, write_f3
 
 
 def begin_population(sparse, layout, request_id, tokens, start, count):
@@ -68,12 +68,19 @@ def probe_sinks(sparse, layer, hidden, residual, positions, ck, cv):
     return layer.mlp(h), residual
 
 
-def tree_selection(sparse, scores, bounds):
+def tree_selection(sparse, scores, bounds, null_scores=None):
     from vllm.distributed import tensor_model_parallel_all_reduce, get_tp_group
     from .tree_selection import select_tree
     started = time.perf_counter()
     group = get_tp_group()
     scores = tensor_model_parallel_all_reduce(scores) / group.world_size
+    qc_evidence = {}
+    if sparse.method == QC_METHOD:
+        # Clip only after both attention means have been combined across all TP heads.
+        null_scores = tensor_model_parallel_all_reduce(null_scores) / group.world_size
+        scores = (scores - null_scores).clamp_min_(0)
+        qc_evidence = dict(null_reader_position=min(sparse.request.question_positions),
+                           qc_source_commit=QC_SOURCE_COMMIT)
     eligible = scores[bounds[1]:]
     config = sparse.tree_f3_config
     links = []
@@ -84,8 +91,8 @@ def tree_selection(sparse, scores, bounds):
     if group.world_size > 1:
         selected = group.broadcast(selected, src=0)
     count, forced = budget(bounds, sparse.ratio)
-    return eligible, selected, dict(selection_method=METHOD, tree_protocol=PROTOCOL,
+    return eligible, selected, dict(selection_method=sparse.method, tree_protocol=protocol_for(sparse.method),
         unit_budget=count, forced=forced, f3_links=links, f3_layers=list(range(16)),
         probe_question_positions=list(range(min(sparse.request.question_positions), bounds[-1])),
         recompute_mask='prefix-fresh-earlier-own-chunk-causal', suffix_mask='prefix-fresh-causal-suffix',
-        decode_mask='native-unmasked', tree_seconds=time.perf_counter()-started)
+        decode_mask='native-unmasked', tree_seconds=time.perf_counter()-started, **qc_evidence)

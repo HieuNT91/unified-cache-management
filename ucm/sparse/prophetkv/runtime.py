@@ -102,7 +102,8 @@ def probe(sparse,positions,embeddings,query_budget=16384):
     trajectory = sparse.method in ('last_traj_4', 'last_traj_4f', 'query_traj_4f')
     query_trajectory = sparse.method == 'query_traj_4f'
     probe_positions = (b[-1] - 1,) if trajectory and not query_trajectory else meta.question_positions
-    tree = sparse.method == 'tree-prophetkv'
+    from runner.tree_prophetkv import QC_METHOD, TREE_METHODS
+    tree = sparse.method in TREE_METHODS
     if tree:
         if getattr(sparse, 'router_capture', False) or getattr(sparse, 'gpu_router', None) is not None:
             raise RuntimeError('tree-prophetkv does not use router capture or routing')
@@ -116,6 +117,7 @@ def probe(sparse,positions,embeddings,query_budget=16384):
         from .tree_runtime import prepare_sinks, probe_sinks
         pos4, h4, r4 = prepare_sinks(sparse, b, device)
     scores=torch.zeros(b[-2],device=device,dtype=torch.float32)
+    null_scores = torch.zeros_like(scores) if sparse.method == QC_METHOD else None
     blocks=sparse.attn_metadata.block_table[0].long()
     cp=torch.arange(b[-2],device=device)
     slots=blocks[cp//64]*64+cp%64
@@ -163,6 +165,8 @@ def probe(sparse,positions,embeddings,query_budget=16384):
                 indices = qp[a:a+query_budget]
                 layer_scores.add_(context_importance(q[indices],ck), alpha=len(indices)/len(qp))
             scores.add_(layer_scores)
+            if null_scores is not None:
+                null_scores.add_(context_importance(q[qp[:1]], ck))
             if capture_layers:
                 captured.append(layer_scores.detach().clone())
             del layer_scores
@@ -220,7 +224,9 @@ def probe(sparse,positions,embeddings,query_budget=16384):
             extra['trajectory_head_fusion'] = 'mean_query_tokens'
     elif tree:
         from .tree_runtime import tree_selection
-        eligible, selected, extra = tree_selection(sparse, scores, b)
+        if null_scores is not None:
+            null_scores.div_(len(scoring_layers))
+        eligible, selected, extra = tree_selection(sparse, scores, b, null_scores)
     elif gpu_router is None:
         eligible, selected = global_selection(scores, b[1], sparse.ratio)
     else:

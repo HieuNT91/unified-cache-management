@@ -77,10 +77,11 @@ def records(base, role, rows, protocol, cases, pins, selected_seeds=None, select
     return data
 
 
-def copied_baseline(base, settings, rows, protocol, data, pins):
+def baseline_metadata(source, settings, rows, protocol, pins):
     from runner.thinking_budget import KEY
-    source = base/'baseline-source'
     role, original, original_rows, original_protocol, cases = metadata(source, pins)
+    if 'baseline_plan_sha256' in settings and pins[source/'plan.json'] != settings['baseline_plan_sha256']:
+        raise ValueError('Baseline plan differs from the configured source')
     if 'nocache' not in cases:
         raise ValueError('baseline-source does not declare nocache')
     if original['dataset'] != settings['dataset']:
@@ -101,8 +102,15 @@ def copied_baseline(base, settings, rows, protocol, data, pins):
         for key in ('sha256', 'subtask', 'ordinal', 'evaluation_protocol', KEY, 'references', 'scoring'):
             if other.get(key) != row.get(key):
                 raise ValueError(f'Baseline input/policy differs: {row["id"]} ({key})')
+    return role, original_rows, original_protocol
+
+
+def with_baseline(source, settings, rows, protocol, data, pins):
+    if 'nocache' in data:
+        raise ValueError('Both the current run and baseline source declare nocache')
+    role, original_rows, original_protocol = baseline_metadata(source, settings, rows, protocol, pins)
     baseline = records(source, role, original_rows, original_protocol, ['nocache'], pins,
-                       selected_seeds=wanted_seeds, selected_ids={r['id'] for r in rows})
+                       selected_seeds=seeds(protocol), selected_ids={r['id'] for r in rows})
     # Equal counts or IDs alone are insufficient: also match the submitted tokens.
     token_hashes = {}
     for values in [baseline['nocache'], *data.values()]:
@@ -116,26 +124,44 @@ def copied_baseline(base, settings, rows, protocol, data, pins):
     return dict(nocache=baseline['nocache'], **data)
 
 
-def snapshot(base):
+def _snapshot(base):
     base = Path(base).resolve()
     pins = {}
     role, settings, rows, protocol, cases = metadata(base, pins)
     expected = [dict(prompt_id=json.dumps([r['id'], seed]), subtask=r['subtask'])
                 for r in rows for seed in seeds(protocol)]
     data = records(base, role, rows, protocol, cases, pins)
-    if role == 'tree' and (base/'baseline-source').exists():
-        data = copied_baseline(base, settings, rows, protocol, data, pins)
+    source = None
+    copied = False
+    if role == 'tree':
+        if 'baseline_source' in settings:
+            source = Path(settings['baseline_source'])
+            if (protocol.get('baseline_source') != str(source)
+                    or protocol.get('baseline_plan_sha256') != settings.get('baseline_plan_sha256')
+                    or not re.fullmatch('[a-f0-9]{64}', settings.get('baseline_plan_sha256', ''))):
+                raise ValueError('Missing or inconsistent baseline provenance')
+        elif (base/'baseline-source').exists():
+            source = base/'baseline-source'
+            copied = True
+        if source is not None:
+            data = with_baseline(source, settings, rows, protocol, data, pins)
     if any(file_hash(path) != digest for path, digest in pins.items()):
         raise ValueError('Experiment metadata or committed receipts changed during read')
+    return expected, data, source, copied
+
+
+def snapshot(base):
+    expected, data, _, _ = _snapshot(base)
     return expected, data
 
 
 def report(base, same_count=False):
     from runner.matched_status import match_records
-    expected, data = snapshot(base)
-    imported = (Path(base)/'baseline-source').exists() and 'nocache' in data and any(
-        case.startswith('tree-prophetkv-') for case in data)
-    same_count = same_count or imported
+    from runner.tree_prophetkv import TREE_METHODS
+    expected, data, source, copied = _snapshot(base)
+    tree_prefixes = tuple(method + '-' for method in TREE_METHODS)
+    has_tree = any(case.startswith(tree_prefixes) for case in data)
+    same_count = same_count or copied
     # Validate all committed metrics, including records outside the intersection.
     summaries = {case: aggregate(records, expected, {}, 'running') for case, records in data.items()}
     matched, matching = match_records(data, expected)
@@ -152,10 +178,10 @@ def report(base, same_count=False):
         'Metrics: '+('exact shared prompt/seed pairs only.' if same_count else 'all available answers per method.'),
         'Done/total uses the full planned cohort. Accuracy is percent; TTFT is seconds.',
     ]
-    if imported:
-        lines += ['Baseline: '+str(Path(base).resolve()/'baseline-source'),
+    if source is not None:
+        lines += ['Baseline: '+str(source),
                   'Baseline keeps its original hardware provenance; TTFT may come from a different server.']
-    elif 'nocache' not in data and any(case.startswith('tree-prophetkv-') for case in data):
+    elif 'nocache' not in data and has_tree:
         lines.append('No baseline-source/ found: reporting tree methods only.')
     fmt = lambda value: 'N/A' if value is None else f'{value:.3f}'
     for scope, table in tables.items():

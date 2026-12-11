@@ -42,6 +42,7 @@ def _ragged_positions_fa2_kernel(
     KV_Start_Loc,
     KV_Seqlen,
     Out,
+    Lse,
     stride_qbs,
     stride_qh,
     stride_kbs,
@@ -59,6 +60,8 @@ def _ragged_positions_fa2_kernel(
     logit_cap: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    STORE_LSE: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
 ):
     """
     Optimized ragged attention kernel with explicit Q positions for position-based causal mask.
@@ -234,6 +237,14 @@ def _ragged_positions_fa2_kernel(
         acc,
         mask=(mask_m[:, None]) & (mask_d[None, :])
     )
+    if STORE_LSE:
+        # Natural-log softmax normalizer of each row, [total_q, heads] fp32 (-inf for an all-masked row): lets two
+        # calls over disjoint key sets be merged exactly by log-sum-exp.
+        if USE_EXP2:
+            lse = (m_i + tl.log2(l_i)) * 0.6931471805599453
+        else:
+            lse = m_i + tl.log(l_i)
+        tl.store(Lse + (cur_q_start_index + offs_m) * NUM_HEADS + cur_head, lse, mask=mask_m)
 
 
 def ragged_positions_attention_fwd(
@@ -253,6 +264,7 @@ def ragged_positions_attention_fwd(
     sliding_window_size=-1,
     config=(64, 128, 8, 2),
     use_exp2=True,
+    lse=None,
 ):
     """
     Ragged attention with explicit Q positions for position-based causal mask.
@@ -277,6 +289,7 @@ def ragged_positions_attention_fwd(
         sm_scale: Softmax scale factor (default: 1/sqrt(head_dim))
         logit_cap: Logit capping value (0 means no capping)
         sliding_window_size: Sliding window size (-1 means no sliding window)
+        lse: optional fp32 [total_q, num_heads] output, the natural-log softmax normalizer of each row
     """
     Lq, Lk = q.shape[-1], k.shape[-1]
 
@@ -301,6 +314,7 @@ def ragged_positions_attention_fwd(
         kv_start_loc,
         kv_seq_len,
         o,
+        o if lse is None else lse,
         q.stride(0),
         q.stride(1),
         k.stride(0),
@@ -320,4 +334,6 @@ def ragged_positions_attention_fwd(
         logit_cap=logit_cap,
         SLIDING_WINDOW_SIZE=sliding_window_size,
         USE_EXP2=use_exp2,
+        STORE_LSE=lse is not None,
+        NUM_HEADS=head,
     )

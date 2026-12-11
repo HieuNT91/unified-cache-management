@@ -1,4 +1,5 @@
 """Persistent prompt collections. CPU metadata code never imports a GPU runtime."""
+from runner.tree_prophetkv import TREE_METHODS
 from runner.layout import sample_provenance
 from runner.reporting import scoring_text
 from contextlib import contextmanager
@@ -537,7 +538,7 @@ def run_collection(args):
             from runner.layout import validate_layout
             for _,sample in samples:
                 validate_layout(sample['token_ids'],sample['boundaries'],sample['question_positions'],sparse=True)
-        if args.method == 'tree-prophetkv':
+        if args.method in TREE_METHODS:
             from runner.tree_prophetkv import PROTOCOL, budget, snapshot_f3
             if descriptor['preparation'].get('tree_protocol') != PROTOCOL:
                 raise ValueError('tree-prophetkv requires a fresh setup built with --tree-prophetkv')
@@ -639,7 +640,7 @@ def execute_collection(args, root, descriptor, samples, cfg, devices, receipt, r
             timings = {}
             started = time.perf_counter()
             before = snapshot(root / 'cache', inventory, entry['chunks']) if cached else None
-            if args.method == 'tree-prophetkv':
+            if args.method in TREE_METHODS:
                 from runner.tree_prophetkv import snapshot_f3
                 f3_before = snapshot_f3(root / 'cache', descriptor['fingerprint'], [sample])
             timings['readiness_seconds'] = time.perf_counter()-started
@@ -680,7 +681,7 @@ def execute_collection(args, root, descriptor, samples, cfg, devices, receipt, r
                     raise RuntimeError('Scheduler request not retired')
                 if before != snapshot(root / 'cache', inventory, entry['chunks']):
                     raise RuntimeError('Persistent KV changed during inference or retirement')
-                if args.method == 'tree-prophetkv' and f3_before != snapshot_f3(root / 'cache', descriptor['fingerprint'], [sample]):
+                if args.method in TREE_METHODS and f3_before != snapshot_f3(root / 'cache', descriptor['fingerprint'], [sample]):
                     raise RuntimeError('Persistent F3 changed during inference or retirement')
             timings['retirement_seconds'] = time.perf_counter()-started
             output = result.outputs[0]

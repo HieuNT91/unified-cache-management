@@ -4,8 +4,16 @@ import math
 from pathlib import Path
 
 METHOD = 'tree-prophetkv'
+QC_METHOD = 'treekv_qc'
+TREE_METHODS = (METHOD, QC_METHOD)
 PROTOCOL = 'tree-prophetkv-f3-local16-source-tree-s4-in-budget-v1'
+QC_PROTOCOL = 'treekv-qc-f3-local16-source-tree-s4-in-budget-v1'
 SOURCE_COMMIT = 'f96cb874c7becddd868f8f47872701f6111489ac'
+QC_SOURCE_COMMIT = '8f2c46d6ff4530cb2e5500c3943fe0d70d860159'
+
+
+def protocol_for(method):
+    return {METHOD: PROTOCOL, QC_METHOD: QC_PROTOCOL}[method]
 
 
 def budget(boundaries, ratio):
@@ -82,14 +90,15 @@ def snapshot_f3(cache, namespace, samples):
     return result
 
 
-def validate_selection(event, sample, ratio):
+def validate_selection(event, sample, ratio, method=METHOD):
     """Replay the source tree from native F3 evidence, then apply the S4 budget."""
     import numpy as np
     from ucm.sparse.prophetkv.tree_selection import select_tree
     bounds = sample['boundaries']
     count, forced = budget(bounds, ratio)
     links = event.get('f3_links', [])
-    if (event.get('selection_method') != METHOD or event.get('tree_protocol') != PROTOCOL
+    if (method not in TREE_METHODS or event.get('selection_method') != method
+            or event.get('tree_protocol') != protocol_for(method)
             or event.get('ratio') != ratio or event.get('unit_budget') != count
             or event.get('forced') != forced or event.get('selected_count') != count
             or event.get('eligible_count') != bounds[-2]-bounds[1]
@@ -102,6 +111,10 @@ def validate_selection(event, sample, ratio):
             or len(links) != bounds[-2]-bounds[1]
             or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1.0001 for v in links)):
         raise RuntimeError('Invalid tree-prophetkv evidence')
+    if method == QC_METHOD and (
+            event.get('null_reader_position') != min(sample['question_positions'])
+            or event.get('qc_source_commit') != QC_SOURCE_COMMIT):
+        raise RuntimeError('Invalid TreeKV QC probe evidence')
     reference, _ = select_tree(np.asarray(links), np.asarray(event['scores']), bounds, ratio)
     if event.get('selected_positions') != reference:
         raise RuntimeError('Tree selection replay mismatch')
