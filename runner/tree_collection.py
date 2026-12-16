@@ -3,6 +3,7 @@ from runner.tree_prophetkv import METHOD, PROTOCOL
 
 SCHEMA = 'tree-prophetkv-thinking-collection-v1'
 RATIOS = (5, 20, 40, 60)
+SAMPLED_TRAVERSAL = 'round-robin-subtask-sequence-seed-method-v1'
 
 
 def chunk_size(protocol):
@@ -35,13 +36,13 @@ def actions(percentages):
 
 
 def phases(protocol):
-    from runner.output_budget import GREEDY_CAPS, GREEDY_PROTOCOL
+    from runner.output_budget import TREE_OVERRIDES, GREEDY_PROTOCOL
     generation = protocol.get('generation_protocol')
     if 'baseline_source' in protocol:
         if generation != GREEDY_PROTOCOL:
             raise ValueError('An external baseline requires the 2048-token greedy protocol')
         return ['cached']
-    return ['baseline', 'cached'] if generation in GREEDY_CAPS else ['cached']
+    return ['baseline', 'cached'] if generation in TREE_OVERRIDES else ['cached']
 
 
 def scheduled_actions(protocol):
@@ -54,8 +55,14 @@ def scheduled_actions(protocol):
 
 
 def inventory(protocol):
+    from runner.output_budget import SAMPLED_PROTOCOL
     chunk_size(protocol)
     expected = scheduled_actions(protocol)
+    checks_required = protocol.get('generation_protocol') != SAMPLED_PROTOCOL
+    if protocol.get('verify_layer_positions', True) is not checks_required:
+        raise ValueError('Layer position verification differs from the tree profile')
+    if not checks_required and protocol.get('traversal') != SAMPLED_TRAVERSAL:
+        raise ValueError('Invalid sampled tree traversal')
     if (protocol.get('schema') != SCHEMA or protocol.get('tree_protocol') != PROTOCOL
             or protocol.get('actions') != expected
             or protocol.get('scheduled_actions') != [a['id'] for a in expected]
@@ -78,6 +85,8 @@ def configure_engine(config, cache, protocol):
     extra['tree_f3'] = dict(protocol=PROTOCOL, cache_dir=str(cache), namespace=str(cache), readonly=False)
     for sparse in extra['ucm_sparse_config'].values():
         sparse.update(method=METHOD, ratio=min(protocol['percentages'])/100)
+        if protocol.get('verify_layer_positions') is False:
+            sparse['verify_layer_positions'] = False
 
 
 def f3_snapshot(cache, samples):

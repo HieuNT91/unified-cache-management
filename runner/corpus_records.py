@@ -73,11 +73,17 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
                            ('thinking_tokens', 'answer_tokens', 'control_tokens', 'output_tokens', 'forced_tokens'))
                     or result['output_tokens'] != sum(result[k] for k in ('thinking_tokens', 'answer_tokens', 'control_tokens'))):
                 raise ValueError('Invalid committed answer metrics')
-            from runner.output_budget import OUTPUT_CAP, GREEDY_CAPS
+            from runner.output_budget import OUTPUT_CAP, GREEDY_CAPS, SAMPLED_PROTOCOL, validate_policy
             from scripts.ruler import CAPS
             cap = CAPS.get(row['subtask']) if protocol['generation_protocol'] == 'ruler-nonthinking-v1' else OUTPUT_CAP
             if protocol['generation_protocol'] in GREEDY_CAPS:
                 _, cap = GREEDY_CAPS[protocol['generation_protocol']]
+            elif protocol['generation_protocol'] == SAMPLED_PROTOCOL:
+                from runner.thinking_budget import KEY
+                policy = validate_policy(row[KEY])
+                if policy['protocol'] != SAMPLED_PROTOCOL:
+                    raise ValueError('Sampled answer policy differs from run')
+                cap = policy['output_reserve']
             if (result.get('max_output_tokens') != cap or result['output_tokens'] > cap
                     or len(result.get('output_token_ids', [])) != result['output_tokens']):
                 raise ValueError('Invalid committed answer output budget')
@@ -123,7 +129,11 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
         ds=json.loads((folder/'diagnostics.json').read_text())
         from runner.naive_reuse import inventory
         definition=dict(method='prophetkv',ratio=.01) if case=='probe' else inventory(protocol)[case]
-        verify_diagnostics(ds,sample,definition['method'],definition['ratio'],tp,range(64))
+        if definition['method'] == 'tree-prophetkv' and protocol.get('verify_layer_positions') is False:
+            from runner.tree_collection import runtime_sample
+            sample = runtime_sample(sample, protocol)
+        verify_diagnostics(ds,sample,definition['method'],definition['ratio'],tp,range(64),
+                           verify_layer_positions=protocol.get('verify_layer_positions', True))
         if case=='probe':
             heads=protocol.get('feature_profile',{}).get('head_layers')
             load_attention(folder,result,sample,protocol['actions'],heads,tp=tp)

@@ -15,11 +15,13 @@ sys.path.insert(0, str(ROOT))
 from runner.corpus import relative
 from runner.corpus_records import accepted, NATIVE_ANSWER_VALIDATION
 from runner.setups import atomic_json, file_hash, fingerprint
-from runner.tree_collection import SCHEMA, RATIOS, actions, inventory, phases, scheduled_actions
+from runner.tree_collection import SCHEMA, RATIOS, SAMPLED_TRAVERSAL, actions, inventory, phases, scheduled_actions
 from runner.tree_prophetkv import METHOD, PROTOCOL, budget
 from runner.tree_profiles import validate
 from runner.thinking_budget import KEY
-from runner.output_budget import GREEDY_CAPS, GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, greedy_policy, RULER_PROTOCOL, LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy
+from runner.output_budget import (TREE_OVERRIDES, GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL,
+    SAMPLED_PROTOCOL, PROTOCOL as PREPARED_PROTOCOL, tree_policy, RULER_PROTOCOL,
+    LONGBENCH_PROTOCOL, validate_sample_policy, validate_policy)
 from scripts.collection_v3 import declaration, seeds, answer_metrics
 from scripts import longbench_a800_control as control
 from scripts.longbench_a800_data import read, freeze
@@ -158,6 +160,16 @@ def adopt(args):
         settings['generation_protocol'] = GREEDY_PROTOCOL
     elif getattr(args, 'greedy_4096', False):
         settings['generation_protocol'] = GREEDY_4096_PROTOCOL
+    elif getattr(args, 'sampled_4096', False):
+        if (seeds(settings) != ([0] if ruler else list(range(8)))
+                or args.percentages != [5, 10, 20, 40, 60, 80] or chunk_size(settings) != 4096):
+            raise ValueError('Sampled profile requires chunk 4096, 5/10/20/40/60/80% and the fixed rollout seeds')
+        settings.update(generation_protocol=SAMPLED_PROTOCOL, traversal=SAMPLED_TRAVERSAL,
+                        verify_layer_positions=False)
+        if not ruler:
+            # The existing v3 manifest describes the original answer schedule.
+            # It contains one immutable token sequence per question, independent of seed.
+            settings['prepared_answer_seeds'] = list(range(4))
     settings['phase_order'] = phases(settings)
     if local:
         settings.update(local_validation=True, validation_prompt_ids=selected)
@@ -183,9 +195,13 @@ def adopt(args):
         if (spec.get('collection_protocol') != settings['collection_protocol']
                 or spec.get('generation_protocol') != PREPARED_PROTOCOL
                 or type(spec.get('answers_per_question')) is not int
-                or spec['answers_per_question'] < args.answers_per_question
                 or spec.get('answer_seeds') != list(range(spec['answers_per_question']))
-                or not set(seeds(settings)).issubset(spec['answer_seeds'])):
+                or any(type(seed) is not int for seed in spec['answer_seeds'])):
+            raise ValueError('Invalid LongBench prepared generation/answer seeds')
+        if settings['generation_protocol'] == SAMPLED_PROTOCOL:
+            if spec['answer_seeds'] != settings['prepared_answer_seeds']:
+                raise ValueError('Expected original four-seed LongBench v3 preparation')
+        elif not set(seeds(settings)).issubset(spec['answer_seeds']):
             raise ValueError('LongBench prepared generation/answer seeds differ from this run')
         model_hashes = spec.get('tokenizer_files', {})
         if spec.get('model_config_sha256') != file_hash(args.model/'config.json'):
@@ -226,7 +242,7 @@ def adopt(args):
                 raise ValueError(f'{row["id"]} at {definition["id"]}: {error}') from error
         value = dict(row, ordinal=sample['source_row'], sha256=digest, dataset=args.dataset,
                      input_tokens=len(sample['token_ids']), evaluation_protocol=sample['evaluation_protocol'],
-                     **{KEY: greedy_policy(sample[KEY], settings['generation_protocol']) if settings['generation_protocol'] in GREEDY_CAPS else sample[KEY]})
+                     **{KEY: tree_policy(sample[KEY], settings['generation_protocol']) if settings['generation_protocol'] in TREE_OVERRIDES else sample[KEY]})
         if not ruler:
             metadata = sample['source_metadata']
             if (metadata['length'] not in ('short', 'medium', 'long')
@@ -297,7 +313,7 @@ def stage(base, role):
 
 
 def report(base, final=False):
-    from runner.reporting import aggregate
+    from scripts.experiment_task_breakdown import rollout_summary
     base = Path(base); settings, plan, _ = load(base); protocol, rows = stage(base, ROLE)
     methods = {}
     expected = [dict(prompt_id=f'{r["id"]}/seed-{seed}', subtask=r['subtask'])
@@ -309,7 +325,7 @@ def report(base, final=False):
                 result = accepted(base/ROLE, case, row, protocol, seed=seed)
                 if result is not None:
                     values.append(dict(answer_metrics(result), prompt_id=f'{row["id"]}/seed-{seed}'))
-        methods[case] = aggregate(values, expected, {}, 'completed' if final else 'running')
+        methods[case] = rollout_summary(values, expected, protocol, 'completed' if final else 'running')
     answers = sum(m['overall']['completed'] for m in methods.values())
     if final and answers != plan['answers']:
         raise ValueError('Cannot finalize incomplete tree collection')
@@ -323,8 +339,11 @@ def report(base, final=False):
     lines = [f'Answers {answers}/{plan["answers"]}; no-cache {result["baseline_answers"]}; feature probes 0.', '',
              '| Method | Done | Accuracy % | TTFT s |', '|---|---:|---:|---:|']
     for name, summary in methods.items():
-        value = summary['overall']; fmt = lambda v: 'N/A' if v is None else f'{v:.3f}'
-        lines.append(f'| {name} | {value["completed"]}/{value["expected"]} | {fmt(value["accuracy_percent"])} | {fmt(value["mean_ttft_seconds"])} |')
+        entries = [(name, summary['overall'])]
+        entries.extend((f'{name} seed {seed}', value) for seed, value in summary.get('by_seed', {}).items())
+        for label, value in entries:
+            fmt = lambda v: 'N/A' if v is None else f'{v:.3f}'
+            lines.append(f'| {label} | {value["completed"]}/{value["expected"]} | {fmt(value["accuracy_percent"])} | {fmt(value["mean_ttft_seconds"])} |')
     text = '\n'.join(lines)+'\n'; (base/('final.md' if final else 'status.md')).write_text(text)
     print(text, flush=True)
     return result
@@ -374,6 +393,8 @@ def check_requested_profile(args):
         requested['generation_protocol'] = GREEDY_PROTOCOL
     elif args.greedy_4096:
         requested['generation_protocol'] = GREEDY_4096_PROTOCOL
+    elif args.sampled_4096:
+        requested['generation_protocol'] = SAMPLED_PROTOCOL
     if requested:
         settings = read(args.root/'settings.json')
         for key, value in requested.items():
@@ -398,8 +419,10 @@ def main():
     p.add_argument('--samples-per-task', type=int, default=500)
     p.add_argument('--answers-per-question', type=int, default=1)
     p.add_argument('--answer-seeds', type=int, nargs='+',
-                   help='LongBench tree only: distinct ascending seeds from prepared provenance; count must match answers-per-question')
+                   help='LongBench tree rollout seeds in ascending order. Sampled 4096 uses seeds 0 through 7.')
     generation = p.add_mutually_exclusive_group()
+    generation.add_argument('--sampled-4096', action='store_true',
+                            help='Fresh no-cache and Tree answers, 4096 thinking and 512 answer content tokens')
     generation.add_argument('--greedy-4096', action='store_true', help='Fresh no-cache and tree answers, greedy decoding, 4096 thinking / 5120 total')
     generation.add_argument('--greedy-2048', action='store_true', help='Measure fresh baseline and tree answers, greedy decoding, 2048 thinking / 3000 total')
     p.add_argument('--tree-method', choices=(METHOD,), default=METHOD)

@@ -25,9 +25,9 @@ def make_policy(tokenizer, prefix, answer_cap, opening_in_prompt=False):
 
 
 def validate_policy(p):
-    from runner.output_budget import TOTAL_PROTOCOLS, validate_policy as validate_total
-    if isinstance(p, dict) and p.get('protocol') in TOTAL_PROTOCOLS:
-        return validate_total(p)
+    from runner.output_budget import COLLECTION_PROTOCOLS, validate_policy as validate_collection
+    if isinstance(p, dict) and p.get('protocol') in COLLECTION_PROTOCOLS:
+        return validate_collection(p)
     from scripts.ruler import CAPS
     if not isinstance(p,dict):
         raise ValueError('Missing thinking budget policy')
@@ -49,9 +49,9 @@ def validate_policy(p):
 
 
 def validate_sample_policy(sample):
-    from runner.output_budget import TOTAL_PROTOCOLS, validate_sample_policy as validate_total
-    if sample.get(KEY, {}).get('protocol') in TOTAL_PROTOCOLS:
-        return validate_total(sample)
+    from runner.output_budget import COLLECTION_PROTOCOLS, validate_sample_policy as validate_collection
+    if sample.get(KEY, {}).get('protocol') in COLLECTION_PROTOCOLS:
+        return validate_collection(sample)
     from scripts.ruler import CAPS
     p = validate_policy(sample.get(KEY))
     if (sample.get('evaluation_protocol') != PROTOCOL or sample.get('execution_profile') != PROFILE or sample['thinking'] is not True

@@ -9,6 +9,8 @@ from .layers import resolve_layers
 from .attention import DEFAULT_POSITION_ATTENTION_KERNEL
 
 class ProphetKV(Blend):
+    verify_layer_positions = True
+
     def __init__(self,config,role):
         cfg=config.kv_transfer_config.kv_connector_extra_config['ucm_sparse_config']
         cfg.setdefault('Blend',cfg['ProphetKV'])  # connector compatibility with UCM 0.3
@@ -23,6 +25,9 @@ class ProphetKV(Blend):
         self.scoring_layers=resolve_layers(self.method, self.blend_config.get('scoring_layers'), self.blend_config.get('num_scoring_layers'))
         if not 0 <= self.ratio <= 1: raise ValueError('ratio must be in [0, 1]')
         self.audit=self.blend_config.get('component_audit',False)
+        self.verify_layer_positions = self.blend_config.get('verify_layer_positions', True)
+        if not self.verify_layer_positions and (self.method != 'tree-prophetkv' or self.audit):
+            raise ValueError('Only non-audit Tree-ProphetKV can omit layer position checks')
         self.request_state=RequestState()
         self.active=False
         self.pending_audit=None
@@ -133,7 +138,7 @@ class ProphetKV(Blend):
             start=self.step_start,end=self.step_end,scheduled_tokens=len(positions),
             recomputed_tokens=len(expected),no_forward=not expected,
             prefill_complete=self.step_end==self.request.boundaries[-1]))
-        if not expected:
+        if not expected and self.verify_layer_positions:
             # Explicitly record all empty layer sets without invoking QKV/FFN.
             for i in range(64):
                 self.record_layer(f'model.layers.{i}.self_attn.attn',self.step_positions)
@@ -187,7 +192,8 @@ class ProphetKV(Blend):
         self.fusion_zero=torch.zeros(1,device=query.device,dtype=torch.int32)
         self.fusion_q_len=torch.tensor([len(query)],device=query.device,dtype=torch.int32)
         self.fusion_k_len=torch.tensor([length],device=query.device,dtype=torch.int32)
-        self.record_layer(layer_name,self.current_positions)
+        if self.verify_layer_positions:
+            self.record_layer(layer_name,self.current_positions)
         if self.audit:
             slots=self.attn_metadata.slot_mapping.clone().long()
             self.skipped_slots=self.full_slots[~torch.isin(self.full_slots,slots)]

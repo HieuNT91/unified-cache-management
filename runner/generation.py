@@ -61,8 +61,9 @@ def generate(engine, tokens, budget, request_id, thinking=False, *, sample=None,
     return result, first, time.perf_counter() - started
 
 
-def verify_diagnostics(workers, sample, method, ratio, tp, expected_layers, *, gpu_scores=False):
-    """Independent CPU replay of each TP rank's global scores and layer sets."""
+def verify_diagnostics(workers, sample, method, ratio, tp, expected_layers, *, gpu_scores=False,
+                       verify_layer_positions=True):
+    """Check global selection and, where recorded, per-layer position lists."""
     import math
     if method in ('last_traj_4', 'last_traj_4f', 'query_traj_4f', 'tree-prophetkv') and gpu_scores:
         raise ValueError('Trajectory controls require their native trajectory evidence')
@@ -149,6 +150,12 @@ def verify_diagnostics(workers, sample, method, ratio, tp, expected_layers, *, g
         if common is not None and common != reference:
             raise RuntimeError('TP ranks disagree on selected positions')
         common = reference
+        if not verify_layer_positions:
+            if method != 'tree-prophetkv' or any(e['kind'] == 'layer_counts' for e in events):
+                raise RuntimeError('Unexpected layer evidence for sampled tree run')
+            if sum(s['recomputed_tokens'] for s in steps) != len(reference) + sample['boundaries'][-1] - end:
+                raise RuntimeError('Incorrect prefill token count')
+            continue
         layers = [e for e in events if e['kind'] == 'layer_counts']
         expected = {f'model.layers.{i}.self_attn.attn' for i in range(64)}
         required = reference + list(range(end, sample['boundaries'][-1]))

@@ -13,7 +13,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from runner.reporting import aggregate
+from runner.reporting import aggregate, metrics
+from runner.output_budget import SAMPLED_PROTOCOL
 from runner.setups import file_hash, fingerprint
 from scripts.collection_v3 import answer_metrics, seeds
 from scripts.export_decode_analysis import baseline_path
@@ -146,26 +147,41 @@ def _snapshot(base):
             check_token_hashes(data)
     if any(file_hash(path) != digest for path, digest in pins.items()):
         raise ValueError('Experiment metadata or committed receipts changed during read')
-    return expected, data, source, copied
+    return expected, data, source, copied, protocol
 
 
 def snapshot(base):
-    expected, data, _, _ = _snapshot(base)
+    expected, data, _, _, _ = _snapshot(base)
     return expected, data
+
+
+def rollout_summary(values, expected, protocol, status):
+    summary = aggregate(values, expected, {}, status)
+    if protocol.get('generation_protocol') == SAMPLED_PROTOCOL:
+        schedule = seeds(protocol)
+        count = len(expected) // len(schedule)
+        summary['by_seed'] = {str(seed): metrics([r for r in values if r['seed'] == seed], count)
+                              for seed in schedule}
+        summary['definitions']['overall'] = 'Mean over available prompt/seed rollouts'
+    return summary
 
 
 def report(base, same_count=False):
     from runner.matched_status import match_records
-    expected, data, source, copied = _snapshot(base)
+    expected, data, source, copied, protocol = _snapshot(base)
     # Historical QC records keep their original method labels.
     has_tree = any(case.startswith(('tree-prophetkv-', 'treekv_qc-')) for case in data)
     same_count = same_count or copied
     # Validate all committed metrics, including records outside the intersection.
-    summaries = {case: aggregate(records, expected, {}, 'running') for case, records in data.items()}
+    summaries = {case: rollout_summary(records, expected, protocol, 'running') for case, records in data.items()}
     matched, matching = match_records(data, expected)
     if same_count:
-        summaries = {case: aggregate(records, expected, {}, 'running') for case, records in matched.items()}
+        summaries = {case: rollout_summary(records, expected, protocol, 'running') for case, records in matched.items()}
     tables = {'overall': {case: summary['overall'] for case, summary in summaries.items()}}
+    sampled = protocol.get('generation_protocol') == SAMPLED_PROTOCOL
+    if sampled:
+        for seed in seeds(protocol):
+            tables[f'seed/{seed}'] = {case: summary['by_seed'][str(seed)] for case, summary in summaries.items()}
     tasks = sorted({r['subtask'] for r in expected})
     tables.update({'task/'+task: {case: summary['subtasks'][task] for case, summary in summaries.items()}
                    for task in tasks})
@@ -176,6 +192,8 @@ def report(base, same_count=False):
         'Metrics: '+('exact shared prompt/seed pairs only.' if same_count else 'all available answers per method.'),
         'Done/total uses the full planned cohort. Accuracy is percent; TTFT is seconds.',
     ]
+    if sampled:
+        lines.append('Overall averages rollouts. Answer tokens exclude the forced transition and prefix.')
     if source is not None:
         lines += ['Baseline: '+str(source),
                   'Baseline keeps its original hardware provenance; TTFT may come from a different server.']
@@ -189,7 +207,8 @@ def report(base, same_count=False):
         for case, value in table.items():
             cells = [case, f'{value["completed"]}/{value["expected"]}', str(value['accuracy_scored'])]
             cells += [fmt(value[key]) for key in (
-                'accuracy_percent', 'mean_ttft_seconds', 'mean_thinking_tokens', 'mean_answer_tokens')]
+                'accuracy_percent', 'mean_ttft_seconds', 'mean_thinking_tokens',
+                'mean_generated_answer_tokens' if sampled else 'mean_answer_tokens')]
             lines.append('| '+' | '.join(cells)+' |')
     return '\n'.join(lines)+'\n', tables, matching
 

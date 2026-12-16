@@ -1,4 +1,4 @@
-"""Versioned 15K thinking / 16K total output policy for collection v3."""
+"""Collection v3 prepared policy and runtime decoding profiles."""
 import math
 
 PROTOCOL = 'qwen3-thinking-15000-total16384-v2'
@@ -15,6 +15,27 @@ GREEDY_CAPS = {
     GREEDY_4096_PROTOCOL: (4096, 5120),
 }
 TOTAL_PROTOCOLS = (PROTOCOL, *GREEDY_CAPS)
+SAMPLED_PROTOCOL = 'qwen3-thinking-4096-answer512-sampled-v1'
+SAMPLED_THINKING_CAP = 4096
+SAMPLED_ANSWER_CAP = 512
+COLLECTION_PROTOCOLS = (*TOTAL_PROTOCOLS, SAMPLED_PROTOCOL)
+TREE_OVERRIDES = (*GREEDY_CAPS, SAMPLED_PROTOCOL)
+
+
+def sampled_reserve(p):
+    # The two content caps exclude the optional opening, closing token,
+    # transition and prepared answer prefix. EOS can end the answer early.
+    return (SAMPLED_THINKING_CAP + SAMPLED_ANSWER_CAP + int(not p['opening_in_prompt'])
+            + 1 + len(p['transition_ids']) + len(p['prefix_ids']))
+
+
+def tree_policy(prepared, protocol):
+    if protocol in GREEDY_CAPS:
+        return greedy_policy(prepared, protocol)
+    if protocol != SAMPLED_PROTOCOL or validate_policy(prepared)['protocol'] != PROTOCOL:
+        raise ValueError('Expected sampled decoding on the original collection v3 policy')
+    return validate_policy(dict(prepared, protocol=protocol, thinking_cap=SAMPLED_THINKING_CAP,
+                                answer_cap=SAMPLED_ANSWER_CAP, output_reserve=sampled_reserve(prepared)))
 
 
 def greedy_policy(prepared, protocol=GREEDY_PROTOCOL):
@@ -44,22 +65,30 @@ def make_policy(tokenizer, prefix='', opening_in_prompt=False):
 
 def validate_policy(p):
     from runner.thinking_budget import SAMPLING
+    sampled = p.get('protocol') == SAMPLED_PROTOCOL
     greedy = p.get('protocol') in GREEDY_CAPS
     cap, reserve = GREEDY_CAPS.get(p.get('protocol'), (THINKING_CAP, OUTPUT_CAP))
     sampling = {k: v for k, v in SAMPLING.items() if k != 'seed'}
     if greedy:
         sampling['temperature'] = 0.0
-    if (p.get('protocol') not in TOTAL_PROTOCOLS or p.get('thinking_cap') != cap
-            or type(p.get('thinking_cap')) is not int or p.get('output_reserve') != reserve
-            or type(p.get('output_reserve')) is not int or 'answer_cap' in p
+    if (p.get('protocol') not in COLLECTION_PROTOCOLS
+            or type(p.get('thinking_cap')) is not int or type(p.get('output_reserve')) is not int
             or type(p.get('opening_in_prompt')) is not bool
             or p.get('sampling') != sampling
             or p.get('seed_source') != 'answer-record-seed'):
-        raise ValueError('Invalid total output budget protocol')
+        raise ValueError('Invalid collection output budget protocol')
     for key in ('eos_ids', 'control_ids', 'transition_ids', 'prefix_ids'):
         if (not isinstance(p.get(key), list) or (key != 'prefix_ids' and not p[key])
                 or any(type(t) is not int or t < 0 for t in p[key])):
             raise ValueError('Invalid total output policy tokens')
+    if sampled:
+        cap, reserve = SAMPLED_THINKING_CAP, sampled_reserve(p)
+        if type(p.get('answer_cap')) is not int or p['answer_cap'] != SAMPLED_ANSWER_CAP:
+            raise ValueError('Invalid sampled answer cap')
+    elif 'answer_cap' in p:
+        raise ValueError('Unexpected answer cap in total output policy')
+    if p['thinking_cap'] != cap or p['output_reserve'] != reserve:
+        raise ValueError('Invalid collection token limits')
     controls = set(p['control_ids'])
     if (any(type(p.get(k)) is not int or p[k] < 0 for k in ('open_id', 'close_id'))
             or p['open_id'] == p['close_id']

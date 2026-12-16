@@ -1,5 +1,42 @@
 # tree-prophetkv on L20 and A800
 
+## Sampled runs with separate thinking and answer limits
+
+Use [tree_prophetkv_sampled.sh](../../scripts/launcher/tree_prophetkv_sampled.sh)
+in a fresh checkout of `prophetkv/tp2-router-data`. The launcher loads the
+[A800](../../config/.env.a800.tree-prophetkv-sampled.example) or
+[L20](../../config/.env.l20.tree-prophetkv-sampled.example) settings directly.
+It reads the existing prepared inputs and uses new result and cache paths.
+
+| Server | Dataset | TP2 pairs | Seeds | Answers per method | Total |
+|---|---|---|---|---:|---:|
+| a800 | LongBench v2, 503 questions | 0–1, 2–3 | 0–7 | 4,024 | 28,168 |
+| l20 | RULER, 13 tasks × 500 questions | 0–1, 2–3, 4–5, 6–7, 8–9 | 0 | 6,500 | 45,500 |
+
+Each server finishes a fresh no-cache baseline before starting Tree-ProphetKV.
+For each prompt, the worker runs 5, 10, 20, 40, 60 and 80% in order for one
+seed before advancing to the next seed. It uses 4096-token chunks, BF16 and
+automatic KV allocation at 95%. The eight LongBench seeds are recorded in the
+new run while the four-seed preparation and original prompt tokens stay intact.
+
+All methods use temperature 0.6, top-p 0.95, top-k 20 and min-p 0. Thinking
+can close naturally or reach 4096 content tokens. There is no loop breaker.
+Answers get up to 512 content tokens even after early closure. The budget
+reserves extra room for delimiters, the transition and any RULER prefix.
+
+This profile skips checking and recording the repeated position list at each
+layer on both ranks. The global selection, agreement between ranks, prefill
+counts and KV alignment checks remain in place. Per-layer position lists
+cannot be recovered from the saved diagnostics.
+
+Run `bash scripts/launcher/tree_prophetkv_sampled.sh a800 start` from the
+checkout on A800, or replace `a800` with `l20` on L20. Use `status` to see
+the mean across all available rollouts and the breakdown by seed and task.
+Use `status_same_count` to compare only matching prompt, seed and token
+identities across all seven methods. This intersection is empty until all
+methods have at least one rollout in common. Use `stop` to pause and `resume`
+to continue from committed results.
+
 ## Greedy sweeps on seed 0
 
 Use [tree_prophetkv_greedy.sh](../../scripts/launcher/tree_prophetkv_greedy.sh)

@@ -121,10 +121,10 @@ class Engine:
         if file_hash(Path(self.protocol['prepared'])/row['prepared'])!=row['sha256']:raise ValueError('Input changed')
         if self.sample['model_config_sha256']!=file_hash(Path(self.protocol['model'])/'config.json'):
             raise ValueError('Prepared model mismatch')
-        from runner.output_budget import GREEDY_CAPS, greedy_policy
-        if self.protocol.get('generation_protocol') in GREEDY_CAPS:
+        from runner.output_budget import TREE_OVERRIDES, tree_policy
+        if self.protocol.get('generation_protocol') in TREE_OVERRIDES:
             from runner.thinking_budget import KEY
-            effective = greedy_policy(self.sample[KEY], self.protocol['generation_protocol'])
+            effective = tree_policy(self.sample[KEY], self.protocol['generation_protocol'])
             if effective != row[KEY]:
                 raise ValueError('Runtime generation policy differs from adopted row')
             self.sample = dict(self.sample, max_output_tokens=effective['output_reserve'], **{KEY: effective})
@@ -265,7 +265,8 @@ class Engine:
             from runner.gpu_router import decision
             routed_decision=decision(ds,policy)
             definition=actions(self.protocol['actions'])[routed_decision['action']]
-        verify_diagnostics(ds,self.sample,definition['method'],definition['ratio'],self.tp,range(64),gpu_scores=integrated)
+        verify_diagnostics(ds,self.sample,definition['method'],definition['ratio'],self.tp,range(64),gpu_scores=integrated,
+                           verify_layer_positions=self.protocol.get('verify_layer_positions', True))
         if dense and output.num_cached_tokens!=0:raise ValueError('Dense request reused KV')
         audits=self.llm.collective_rpc(router_dense_receipt) if dense and self.cached else []
         if not dense and mode==PROBE_ANSWER_VALIDATION:

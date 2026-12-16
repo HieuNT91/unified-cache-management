@@ -141,9 +141,22 @@ def execution_seeds(protocol, case, only_seed):
     return [only_seed]
 
 
+def execution_pairs(protocol, cases, only_seed):
+    """Keep one prompt cache for all rollouts. Preserve legacy method-major order."""
+    from runner.tree_collection import SAMPLED_TRAVERSAL
+    if protocol.get('traversal') == SAMPLED_TRAVERSAL:
+        for seed in execution_seeds(protocol, None, only_seed):
+            for case in cases:
+                yield case, seed
+    else:
+        for case in cases:
+            for seed in execution_seeds(protocol, case, only_seed):
+                yield case, seed
+
+
 def pending(protocol, rows, root, cases, only_seed=None):
     return [r for r in rows if any(accepted(root, c, r, protocol, **({'seed': seed} if seed is not None else {})) is None
-                                  for c in cases for seed in execution_seeds(protocol, c, only_seed))]
+                                  for c, seed in execution_pairs(protocol, cases, only_seed))]
 
 
 def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=None):
@@ -177,21 +190,20 @@ def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=
                 case = None
                 progress(base, role, f"{phase}: starting {row['id']}", group)
                 engine.begin(row)
-                for case in cases:
-                    for seed in execution_seeds(protocol, case, only_seed):
-                        kwargs = {'seed': seed} if seed is not None else {}
-                        if accepted(root, case, row, protocol, **kwargs) is not None:
-                            continue
-                        folder = record_dir(root, case, row['id'], **kwargs)
-                        if folder.exists():
-                            history = root/'incomplete'/f'{case}-{row["id"]}-{seed}-{uuid.uuid4().hex}'
-                            history.parent.mkdir(exist_ok=True); folder.rename(history)
-                        if case == 'probe':
-                            result, diagnostics, _ = engine.probe(folder)
-                        else:
-                            result, diagnostics = engine.answer(definitions[case], case, **kwargs)
-                        publish(root, case, row, protocol, result, diagnostics, **kwargs)
-                        progress(base, role, f"{case}: accepted {row['id']} seed={seed}", group)
+                for case, seed in execution_pairs(protocol, cases, only_seed):
+                    kwargs = {'seed': seed} if seed is not None else {}
+                    if accepted(root, case, row, protocol, **kwargs) is not None:
+                        continue
+                    folder = record_dir(root, case, row['id'], **kwargs)
+                    if folder.exists():
+                        history = root/'incomplete'/f'{case}-{row["id"]}-{seed}-{uuid.uuid4().hex}'
+                        history.parent.mkdir(exist_ok=True); folder.rename(history)
+                    if case == 'probe':
+                        result, diagnostics, _ = engine.probe(folder)
+                    else:
+                        result, diagnostics = engine.answer(definitions[case], case, **kwargs)
+                    publish(root, case, row, protocol, result, diagnostics, **kwargs)
+                    progress(base, role, f"{case}: accepted {row['id']} seed={seed}", group)
                 deletion = engine.end()
                 atomic_json(root/'deletions'/f'{phase}-{row["id"]}.json', deletion)
         except BaseException as error:
