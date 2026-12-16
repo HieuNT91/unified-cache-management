@@ -98,8 +98,9 @@ class ProphetKV(Blend):
             raise RuntimeError('Missing persistent connector block mapping')
         self.active=True
         self.step_start=start;self.step_end=start+count
-        self.full_slots=attn_metadata.slot_mapping.clone().long()
-        self.prefix_blocks=attn_metadata.block_table[0][:self.req.prefix_blk_len].clone().long()
+        if self.audit:
+            self.full_slots=attn_metadata.slot_mapping.clone().long()
+            self.prefix_blocks=attn_metadata.block_table[0][:self.req.prefix_blk_len].clone().long()
         self.blend_req_metas.requests=[self.req]
         return self.blend_req_metas
 
@@ -188,16 +189,15 @@ class ProphetKV(Blend):
         self.fusion_zero=torch.zeros(1,device=query.device,dtype=torch.int32)
         self.fusion_q_len=torch.tensor([len(query)],device=query.device,dtype=torch.int32)
         self.fusion_k_len=torch.tensor([length],device=query.device,dtype=torch.int32)
-        slots=self.attn_metadata.slot_mapping.clone().long()
-        self.skipped_slots=self.full_slots[~torch.isin(self.full_slots,slots)]
-        event=dict(kind='layer_counts',layer=layer_name,request_id=self.request.request_id,
-            projection_tokens=self.projection_count,attention_tokens=len(query),ffn_tokens=len(query),
-            prefix_tokens=self.req.prefix_len,fresh_suffix_tokens=self.request.boundaries[-1]-self.request.boundaries[-2],skipped_tokens=len(self.skipped_slots))
         self.record_layer(layer_name,self.current_positions)
-        event['selected_set_verified']=True
         if self.audit:
+            slots=self.attn_metadata.slot_mapping.clone().long()
+            self.skipped_slots=self.full_slots[~torch.isin(self.full_slots,slots)]
+            event=dict(kind='fusion_audit',layer=layer_name,request_id=self.request.request_id,
+                projection_tokens=self.projection_count,attention_tokens=len(query),ffn_tokens=len(query),
+                prefix_tokens=self.req.prefix_len,fresh_suffix_tokens=self.request.boundaries[-1]-self.request.boundaries[-2],
+                skipped_tokens=len(self.skipped_slots),selected_set_verified=True)
             cache=forward_context.no_compile_layers[layer_name].kv_cache[forward_context.virtual_engine]
-            event['kind']='fusion_audit'
             self.pending_audit=(slots,key.clone(),value.clone(),
                 cache[:,self.skipped_slots//64,self.skipped_slots%64].clone(),
                 cache[:,self.prefix_blocks].clone(),event)
