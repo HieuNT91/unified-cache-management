@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from runner.corpus_records import publish, record_dir
 from runner.reporting import OutputAnalyzer
@@ -124,12 +125,37 @@ class BaselineBreakdownTests(unittest.TestCase):
             self.assertEqual((matched['nocache']['completed'], matched['nocache']['mean_ttft_seconds']), (1, 4.))
             for case in cases:
                 self.assertEqual(matched[case]['completed'], 1)
+            # Keep full-status semantics on a different host with the same pinned copy.
+            copied = base/'baseline-source'
+            original.rename(copied)
+            self.assertEqual(report.report(base)[1]['overall'], full)
+            self.assertEqual(report.report(base, same_count=True)[1]['overall'], matched)
+            copied.rename(original)
             # A replacement, internally consistent baseline is still the wrong configured run.
             baseline_plan = dict(report.read(original/'plan.json'), changed=True)
             atomic_json(original/'plan.json', baseline_plan)
             atomic_json(baseline[0]/'protocol.json', dict(baseline[1], plan_sha256=fingerprint(baseline_plan)))
             with self.assertRaisesRegex(ValueError, 'Baseline plan differs'):
                 report.report(base)
+
+    def test_fresh_4096_baseline_and_tree_require_identical_submitted_tokens(self):
+        from scripts import tree_prophetkv_data as collection
+        from test_tree_collection import fixture as tree_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            args = tree_fixture(Path(tmp), 'longbench-v2')
+            args.greedy_4096 = True
+            args.answers_per_question = 1
+            args.percentages = [5]
+            with patch('scripts.router_control.code_hashes', return_value={}):
+                collection.adopt(args)
+            protocol, rows = collection.stage(args.root, 'tree')
+            stage = (args.root/'tree', protocol, rows)
+            atomic_json(stage[0]/'sessions/init/initialization.json', dict(validated=True, engine_config={}))
+            commit(stage, 'nocache', token_hash='a'*64)
+            commit(stage, 'tree-prophetkv-5', token_hash='b'*64)
+            for same_count in (False, True):
+                with self.subTest(same_count=same_count), self.assertRaisesRegex(ValueError, 'token identity differs'):
+                    report.report(args.root, same_count=same_count)
 
     def test_mismatched_source_identity_rejected_even_with_equal_ids_and_counts(self):
         for field in ('sha256','subtask','references','evaluation_protocol',KEY):

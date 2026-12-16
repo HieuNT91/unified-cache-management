@@ -1,5 +1,38 @@
 # tree-prophetkv on L20 and A800
 
+## Greedy sweeps on seed 0
+
+Use [tree_prophetkv_greedy.sh](../../scripts/launcher/tree_prophetkv_greedy.sh)
+with `l20` for RULER or `a800` for LongBench v2. Both profiles use temperature 0,
+chunk size 4096 and 5, 10, 20, 40, 60 and 70% recomputation.
+
+| Option | Thinking cap | Total output cap | No-cache |
+|---|---:|---:|---|
+| Default | 2048 | 3000 | Read seed 0 from `BASELINE_DIR` |
+| `--thinking-4096` | 4096 | 5120 | Run a fresh baseline before the six Tree settings |
+
+Keep the same option for `start`, `status`, `status same count`, `resume` and
+`stop`. The launcher checks the dataset and generation profile against the saved
+run before reporting or stopping. For a new 4096 run, set `PREPARED_DIR` directly
+or use the path recorded by `PREPARED_FROM`. A configured 4096 run can resume from
+its own settings while those prepared inputs remain available.
+
+When creating a 2048 run, the controller checks whether the original Tree run
+already finished the same seed-0 sweep on the same inputs and devices. It uses
+the completion receipt tied to the original plan. If the sweep is complete,
+it stops before creating a new run. To intentionally remeasure TTFT with the
+updated implementation, prefix the new run's `start` command with
+`TREE_RERUN_COMPLETED=1`. Existing experiments resume normally. The override
+does not bypass baseline identity checks or replace any results.
+
+Both status modes check token hashes across methods for each prompt and seed.
+The default shows all available results. `status same count` uses the intersection
+of committed answers. The LongBench decode exporter also reads the configured
+no-cache source. When transferring a run, a matching copy in `baseline-source/`
+can replace an unavailable external path. The pinned plan hash must match.
+
+## Original multi-seed and non-greedy launchers
+
 Run only `tree-prophetkv`, using complete prepared inputs manually copied from
 the completed no-cache run. The launcher never copies inputs, tokenizes,
 prepares, reruns no-cache, extracts features or runs independent feature probes.

@@ -90,6 +90,7 @@ class WorkerStateTests(unittest.TestCase):
         from ucm.sparse.prophetkv.prophetkv import ProphetKV
         from ucm.sparse.blend.blend import BlendMetaData
         sparse = ProphetKV.__new__(ProphetKV)
+        sparse.audit = False
         sparse.request_state = RequestState()
         sparse.prefill_state = None
         sparse.block_size = 64

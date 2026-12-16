@@ -1,11 +1,14 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from runner.output_budget import GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL
 from runner.tree_collection import configure_engine, inventory
 from runner.tree_profiles import config
 from runner.tree_prophetkv import METHOD, PROTOCOL
@@ -56,7 +59,6 @@ class TreeGreedyCollectionTests(unittest.TestCase):
                 inventory(dict(protocol, tree_method='treekv_qc'))
 
     def test_4096_runs_fresh_baseline_then_all_tree_rates(self):
-        from runner.output_budget import GREEDY_4096_PROTOCOL
         from runner.thinking_budget import BudgetState, KEY
         for dataset in ('ruler', 'longbench-v2'):
             with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as tmp:
@@ -120,8 +122,6 @@ class TreeGreedyCollectionTests(unittest.TestCase):
                 self.assertNotIn('--baseline-source', longer)
                 for key in ('--root', '--cache-root'):
                     self.assertIn('greedy4096-total5120', longer[longer.index(key)+1])
-                for command in [('status',), ('status','same','count')]:
-                    self.assertEqual(call(*command, flags=flags)[1], longer[longer.index('--root')+1])
                 args = call('start')
                 self.assertEqual(args[1], 'start')
                 self.assertEqual(args[args.index('--tree-method')+1], METHOD)
@@ -137,9 +137,91 @@ class TreeGreedyCollectionTests(unittest.TestCase):
                 self.assertIn('tree-prophetkv-', result_dir)
                 self.assertNotEqual(result_dir, args[args.index('--baseline-source')+1])
                 self.assertIn('tree-prophetkv-', args[args.index('--cache-root')+1])
-                for command, filename in [(('status',), 'experiment_task_breakdown.py'),
-                                          (('status_same_count',), 'experiment_same_count.py'),
-                                          (('status','same','count'), 'experiment_same_count.py')]:
-                    target, path = call(*command)
-                    self.assertEqual(Path(target).name, filename)
-                    self.assertEqual(path, result_dir)
+                for option, start_args in [((), args), (flags, longer)]:
+                    for command, action in [(('status',), 'status-breakdown'),
+                                            (('status_same_count',), 'status_same_count'),
+                                            (('status','same','count'), 'status_same_count'),
+                                            (('stop',), 'stop')]:
+                        report_args = call(*command, flags=option)
+                        self.assertEqual(Path(report_args[0]).name, 'tree_prophetkv_data.py')
+                        self.assertEqual(report_args[1], action)
+                        for key in ('--root', '--dataset'):
+                            self.assertEqual(report_args[report_args.index(key)+1],
+                                             start_args[start_args.index(key)+1])
+                        self.assertIn('--greedy-4096' if option else '--greedy-2048', report_args)
+                    if server == 'a800':
+                        self.assertEqual(call('resume-seed0', flags=option)[2:], call('stop', flags=option)[2:])
+
+    def test_4096_resume_finds_its_frozen_prepared_path(self):
+        script = Path(collection.__file__).parent/'launcher/tree_prophetkv_greedy.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_python = root/'python'
+            fake_python.write_text(f'#!/bin/sh\nif [ "$1" = "-c" ]; then exec {shlex.quote(sys.executable)} "$@"; fi\nprintf "%s\\n" "$@"\n')
+            fake_python.chmod(0o755)
+            original = root/'original'
+            original.mkdir()
+            (original/'settings.json').write_text(json.dumps({'prepared': str(root/'prepared inputs')}))
+            for server in ('a800', 'l20'):
+                with self.subTest(server=server):
+                    result = root/server
+                    env = dict(PATH=os.environ['PATH'], PYTHON_BIN=str(fake_python),
+                               EXPERIMENT_DIR=str(result), PREPARED_FROM=str(original))
+                    def prepared(command, **overrides):
+                        args = subprocess.check_output(
+                            ['bash', str(script), '--thinking-4096', server, command],
+                            env=dict(env, **overrides), text=True).splitlines()
+                        self.assertNotIn('--baseline-source', args)
+                        return args[args.index('--prepared')+1]
+
+                    self.assertEqual(prepared('configure'), str(root/'prepared inputs'))
+                    result.mkdir()
+                    (result/'settings.json').write_text(json.dumps({'prepared': str(root/'frozen inputs')}))
+                    self.assertEqual(prepared('resume', PREPARED_FROM=str(root/'unavailable')),
+                                     str(root/'frozen inputs'))
+                    self.assertEqual(prepared('resume', PREPARED_DIR=str(root/'explicit')), str(root/'explicit'))
+
+    def test_stop_and_status_match_the_requested_run_before_access(self):
+        commands = ('stop', 'status-breakdown', 'status_same_count', 'status', 'report')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'settings.json').write_text(json.dumps(
+                {'dataset': 'longbench-v2', 'generation_protocol': GREEDY_PROTOCOL}))
+            with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ''}), \
+                    patch.object(collection, 'stage') as stage, patch('scripts.launcher_stop.stop') as stop, \
+                    patch('scripts.experiment_task_breakdown.report', return_value=('', {}, {})) as breakdown, \
+                    patch.object(collection, 'report') as report_status, patch('sys.stderr'), patch('sys.stdout'):
+                for command in (*commands, 'resume-seed0'):
+                    for flags in [('--dataset', 'longbench-v2', '--greedy-4096'),
+                                  ('--dataset', 'ruler', '--greedy-2048')]:
+                        with self.subTest(command=command, flags=flags), \
+                                patch.object(sys, 'argv', ['tree', command, '--root', str(root), *flags]), \
+                                self.assertRaises(SystemExit):
+                            collection.main()
+                for target in (stage, stop, breakdown, report_status):
+                    target.assert_not_called()
+                for command in commands:
+                    with patch.object(sys, 'argv', ['tree', command, '--root', str(root),
+                                                    '--dataset', 'longbench-v2', '--greedy-2048']):
+                        collection.main()
+                stage.assert_called_once_with(root, collection.ROLE)
+                stop.assert_called_once_with(root, Path(collection.__file__).name, root/collection.ROLE)
+                self.assertEqual([call.kwargs['same_count'] for call in breakdown.call_args_list], [False, True])
+                self.assertEqual(report_status.call_count, 2)
+
+    def test_4096_cannot_resume_seed0_using_an_old_env_file(self):
+        script = Path(collection.__file__).parent/'launcher/tree_prophetkv_greedy.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root/'stale.env'
+            env_file.write_text(f'EXPERIMENT_DIR={root}\nPYTHON_BIN={sys.executable}\n')
+            (root/'settings.json').write_text(json.dumps(
+                {'dataset': 'longbench-v2', 'generation_protocol': GREEDY_PROTOCOL}))
+            for command in [('stop',), ('status',), ('status','same','count'), ('resume-seed0',)]:
+                result = subprocess.run(['bash', str(script), '--thinking-4096', 'a800', *command],
+                                        env=dict(PATH=os.environ['PATH'], UCM_ENV_FILE=str(env_file),
+                                                 OPENBLAS_NUM_THREADS='1', PYTHONDONTWRITEBYTECODE='1'),
+                                        text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'requested {GREEDY_4096_PROTOCOL!r}', result.stderr)
+                self.assertEqual(result.stdout, '')

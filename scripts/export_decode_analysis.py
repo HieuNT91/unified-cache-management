@@ -39,6 +39,24 @@ def valid_hash(value):
     return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
 
 
+def baseline_path(base, settings, protocol):
+    """Locate the no-cache source; readers verify its pinned plan when they read it."""
+    copied = base / 'baseline-source'
+    keys = ('baseline_source', 'baseline_plan_sha256')
+    if not any(key in settings or key in protocol for key in keys):
+        return copied if copied.exists() else None
+    name = settings.get('baseline_source')
+    if (not isinstance(name, str) or not Path(name).is_absolute()
+            or not valid_hash(settings.get('baseline_plan_sha256'))
+            or any(settings.get(key) != protocol.get(key) for key in keys)):
+        raise ValueError('Missing or inconsistent baseline provenance')
+    original = Path(name)
+    # A transported experiment may carry the pinned baseline alongside its results.
+    if not original.exists() and copied.exists():
+        return copied
+    return original
+
+
 class Reader:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -207,8 +225,14 @@ def export(root, output=None, *, methods=None, seeds=None, question_ids=None,
     require(str(output).endswith('.jsonl.gz'), 'Output must end in .jsonl.gz')
     require(not output.exists() and not output.is_symlink(), f'Output exists: {output}')
     sources = [main]
-    if main['tree'] and (reader.root / 'baseline-source').exists():
-        sources.append(source(reader.root / 'baseline-source'))
+    if main['tree']:
+        path = baseline_path(reader.root, main['settings'], main['stages'][0]['protocol'])
+        if path is not None:
+            baseline = source(path)
+            if 'baseline_plan_sha256' in main['settings']:
+                require(baseline['reader'].pins['plan.json'] == main['settings']['baseline_plan_sha256'],
+                        'Baseline plan differs from the configured source')
+            sources.append(baseline)
     ids = set(main['rows'])
     if question_ids:
         lookup = {r['source_id']: pid for pid, r in main['rows'].items()}
@@ -220,6 +244,8 @@ def export(root, output=None, *, methods=None, seeds=None, question_ids=None,
         require(set(seeds) <= set(selected_seeds) and seeds, 'Unknown/empty --seeds')
         selected_seeds = sorted(set(seeds))
     if len(sources) > 1:
+        require(not output.resolve().is_relative_to(sources[1]['reader'].root),
+                'Output must be outside the baseline source')
         check_baseline(main, sources[1], ids)
     available = {m for s in main['stages'] for m in s['methods']}
     if len(sources) > 1:

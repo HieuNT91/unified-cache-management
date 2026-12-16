@@ -25,7 +25,7 @@ def fingerprint(value):
                                     ensure_ascii=True).encode()).hexdigest()
 
 
-def fixture(root, tree=False, seeds=(0, 1), legacy=False):
+def fixture(root, tree=False, seeds=(0, 1), legacy=False, baseline_source=None, with_nocache=False):
     settings = dict(schema='tree-prophetkv-thinking-collection-v1' if tree else 'tp2-data-config-v3',
                     dataset='longbench-v2', model='/missing/model', prepared='/missing/prepared',
                     cache_root='/missing/cache', generation_protocol='thinking-test')
@@ -33,10 +33,15 @@ def fixture(root, tree=False, seeds=(0, 1), legacy=False):
         settings.update(collection_protocol='tp2-data-v3', answers_per_question=len(seeds), answer_seeds=list(seeds))
     if tree:
         settings['kv_chunk_size'] = 1024
+    if baseline_source is not None:
+        settings.update(baseline_source=str(baseline_source),
+                        baseline_plan_sha256=hashlib.sha256((baseline_source/'plan.json').read_bytes()).hexdigest())
     rows = [dict(id=f'longbench-v2-{i:03}', source_id=f'public-question-{i}', sha256=str(i)*64,
                  ordinal=i, subtask='Agent history QA', scoring='longbench_v2', references=['B']) for i in range(2)]
     methods = {'tree': ['tree-prophetkv-5', 'tree-prophetkv-60']} if tree else (
         {'primary': ['nocache'], 'extra': ['prophetkv-5']} if legacy else {'primary': ['nocache', 'prophetkv-5']})
+    if tree and with_nocache:
+        methods['tree'].insert(0, 'nocache')
     settings_sha = write(root/'settings.json', settings)
     rows_sha = write(root/'rows.json', rows)
     plan = dict(settings_sha256=settings_sha, rows_sha256=rows_sha, schedule=methods)
@@ -152,6 +157,30 @@ class DecodeExportTests(unittest.TestCase):
         values = read_export(self.export(methods=['nocache'], seeds=[0], question_ids=[rows[0]['id']]))
         self.assertEqual(values[-1]['answers'], 1)
         self.assertEqual(values[-1]['missing_per_method'], {'nocache': 0})
+
+    def test_external_baseline_and_relocated_copy_require_the_pinned_plan(self):
+        baseline = Path(self.tmp.name)/'previous-greedy-run'
+        base_rows = fixture(baseline, tree=True, with_nocache=True)
+        rows = fixture(self.root, tree=True, seeds=(0,), baseline_source=baseline)
+        commit(baseline, base_rows[0], 'nocache', role='tree')
+        commit(baseline, base_rows[0], 'nocache', seed=1, role='tree')
+        commit(baseline, base_rows[0], 'tree-prophetkv-60')
+        commit(self.root, rows[0], 'tree-prophetkv-5')
+        values = read_export(self.export())[1:-1]
+        self.assertEqual([(v['method'], v['seed']) for v in values], [('tree-prophetkv-5', 0), ('nocache', 0)])
+        relocated = self.root/'baseline-source'
+        baseline.rename(relocated)
+        selected = exporter.export(self.root, Path(self.tmp.name)/'baseline.jsonl.gz', methods=['nocache'], quiet=True)
+        self.assertEqual([v['method'] for v in read_export(selected)[1:-1]], ['nocache'])
+        plan_path = relocated/'plan.json'
+        different_plan = dict(json.loads(plan_path.read_bytes()), replaced=True)
+        write(plan_path, different_plan)
+        protocol_path = relocated/'tree'/'protocol.json'
+        write(protocol_path, dict(json.loads(protocol_path.read_bytes()), plan_sha256=fingerprint(different_plan)))
+        bad = Path(self.tmp.name)/'bad.jsonl.gz'
+        with self.assertRaisesRegex(ValueError, 'Baseline plan differs'):
+            exporter.export(self.root, bad, quiet=True)
+        self.assertFalse(bad.exists())
 
     def test_size_limit_publishes_nothing_and_does_not_truncate(self):
         rows = fixture(self.root)

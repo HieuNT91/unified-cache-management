@@ -88,6 +88,31 @@ def protocol_for(settings, plan):
     return result
 
 
+def completed_seed_zero_sweep(settings, original, samples):
+    """Check the source's completion receipts after baseline_metadata matched every input."""
+    keys = ('schema', 'tree_protocol', 'model', 'tp', 'groups', 'hardware_profile',
+            'kv_chunk_size', 'percentages')
+    if (seeds(settings) != [0] or any(original.get(k) != settings.get(k) for k in keys)
+            or original.get('tree_method', METHOD) != METHOD):
+        return False
+    expected = scheduled_actions(dict(settings, phase_order=['baseline', 'cached']))
+    if (original.get('actions') != expected
+            or original.get('scheduled_actions') != [a['id'] for a in expected]):
+        return False
+    stage_dir = Path(settings['baseline_source'])/ROLE
+    for name, evidence in (
+            ('complete.json', dict(complete=True, baseline_answers=samples*len(seeds(original)))),
+            ('complete-seed-0.json', dict(seed=0, answers=samples*len(expected)))):
+        path = stage_dir/name
+        if path.is_file():
+            receipt = read(path)
+            if (receipt.get('plan_sha256') == settings['baseline_plan_sha256']
+                    and receipt.get('owned_engines_exited') is True
+                    and all(receipt.get(k) == v for k, v in evidence.items())):
+                return True
+    return False
+
+
 def adopt(args):
     from scripts.router_control import code_hashes
     ruler = args.dataset == 'ruler'
@@ -214,7 +239,12 @@ def adopt(args):
     if baseline_source is not None:
         from scripts.experiment_task_breakdown import baseline_metadata
         # Check the existing no-cache cohort before scheduling any tree answers.
-        baseline_metadata(baseline_source, settings, rows, settings, {})
+        role, original_rows, original = baseline_metadata(baseline_source, settings, rows, settings, {})
+        if (role == ROLE and len(original_rows) == len(rows)
+                and os.environ.get('TREE_RERUN_COMPLETED') != '1'
+                and completed_seed_zero_sweep(settings, original, len(rows))):
+            raise ValueError(f'Tree-ProphetKV seed 0 already completed for these inputs and rates at '
+                             f'{baseline_source}. Set TREE_RERUN_COMPLETED=1 to measure a fresh run.')
     if file_hash(receipt_path) != receipt_hash or file_hash(args.prepared/'manifest.jsonl') != manifest_hash:
         raise ValueError('Prepared receipts changed during adoption')
     settings['code'] = code_hashes()  # provenance; resume accepts source updates
@@ -336,9 +366,25 @@ def supervise(base, only_seed=None):
             atomic_json(base/ROLE/'supervisor.json', state)
 
 
+def check_requested_profile(args):
+    requested = {}
+    if args.dataset is not None:
+        requested['dataset'] = args.dataset
+    if args.greedy_2048:
+        requested['generation_protocol'] = GREEDY_PROTOCOL
+    elif args.greedy_4096:
+        requested['generation_protocol'] = GREEDY_4096_PROTOCOL
+    if requested:
+        settings = read(args.root/'settings.json')
+        for key, value in requested.items():
+            if value != settings.get(key):
+                raise ValueError(f'{args.root} has {key}={settings.get(key)!r}, requested {value!r}')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('configure', 'start', 'detach', 'resume', 'resume-seed0', 'stop', 'status', 'report', 'supervise', 'worker'))
+    p.add_argument('command', choices=('configure', 'start', 'detach', 'resume', 'resume-seed0', 'stop', 'status',
+                                       'status-breakdown', 'status_same_count', 'report', 'supervise', 'worker'))
     p.add_argument('--root', type=Path, required=True)
     p.add_argument('--only-seed', type=int, choices=(0,), help=argparse.SUPPRESS)
     for name in ('model', 'prepared', 'cache-root'):
@@ -372,6 +418,11 @@ def main():
         raise ValueError('Coordinator must be CPU-only')
     if args.only_seed is not None and args.command not in ('worker', 'supervise'):
         p.error('Use resume-seed0 to select seed 0')
+    if args.command in ('stop', 'resume-seed0', 'status', 'report', 'status-breakdown', 'status_same_count'):
+        try:
+            check_requested_profile(args)
+        except (OSError, ValueError) as error:
+            p.exit(1, f'Cannot {args.command}: {error}\n')
     if args.command == 'resume-seed0':
         settings, _, _ = load(args.root)
         seed0_scope(settings)
@@ -392,6 +443,13 @@ def main():
         from scripts.launcher_stop import stop
         stage(args.root, ROLE)
         stop(args.root, Path(__file__).name, args.root/ROLE)
+    elif args.command in ('status-breakdown', 'status_same_count'):
+        from scripts.experiment_task_breakdown import report as task_breakdown
+        try:
+            text, _, _ = task_breakdown(args.root, same_count=args.command == 'status_same_count')
+        except (OSError, ValueError, KeyError) as error:
+            p.exit(1, f'Cannot report {args.root}: {error}\n')
+        print(text, end='')
     else:
         report(args.root)
 

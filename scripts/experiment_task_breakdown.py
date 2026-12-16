@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runner.reporting import aggregate
 from runner.setups import file_hash, fingerprint
 from scripts.collection_v3 import answer_metrics, seeds
+from scripts.export_decode_analysis import baseline_path
 
 
 def read(path):
@@ -111,9 +112,13 @@ def with_baseline(source, settings, rows, protocol, data, pins):
     role, original_rows, original_protocol = baseline_metadata(source, settings, rows, protocol, pins)
     baseline = records(source, role, original_rows, original_protocol, ['nocache'], pins,
                        selected_seeds=seeds(protocol), selected_ids={r['id'] for r in rows})
+    return dict(nocache=baseline['nocache'], **data)
+
+
+def check_token_hashes(data):
     # Equal counts or IDs alone are insufficient: also match the submitted tokens.
     token_hashes = {}
-    for values in [baseline['nocache'], *data.values()]:
+    for values in data.values():
         for value in values:
             digest = value.get('token_sha256', '')
             if not re.fullmatch('[a-f0-9]{64}', digest):
@@ -121,7 +126,6 @@ def with_baseline(source, settings, rows, protocol, data, pins):
             previous = token_hashes.setdefault(value['prompt_id'], digest)
             if previous != digest:
                 raise ValueError('Baseline/method token identity differs: '+value['prompt_id'])
-    return dict(nocache=baseline['nocache'], **data)
 
 
 def _snapshot(base):
@@ -134,17 +138,12 @@ def _snapshot(base):
     source = None
     copied = False
     if role == 'tree':
-        if 'baseline_source' in settings:
-            source = Path(settings['baseline_source'])
-            if (protocol.get('baseline_source') != str(source)
-                    or protocol.get('baseline_plan_sha256') != settings.get('baseline_plan_sha256')
-                    or not re.fullmatch('[a-f0-9]{64}', settings.get('baseline_plan_sha256', ''))):
-                raise ValueError('Missing or inconsistent baseline provenance')
-        elif (base/'baseline-source').exists():
-            source = base/'baseline-source'
-            copied = True
+        source = baseline_path(base, settings, protocol)
         if source is not None:
+            copied = 'baseline_source' not in settings
             data = with_baseline(source, settings, rows, protocol, data, pins)
+        if 'nocache' in data:
+            check_token_hashes(data)
     if any(file_hash(path) != digest for path, digest in pins.items()):
         raise ValueError('Experiment metadata or committed receipts changed during read')
     return expected, data, source, copied

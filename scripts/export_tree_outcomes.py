@@ -1,4 +1,4 @@
-"""Export all committed tree and copied no-cache outcomes without probes."""
+"""Export committed tree and no-cache outcomes without probes."""
 import json
 import math
 import os
@@ -18,7 +18,7 @@ def export(root, output=None, quiet=False):
     if output.exists() or output.is_symlink():
         raise ValueError(f'Output exists; choose another --output: {output}')
     # This reader verifies original receipts, input/policy/token identity and
-    # selects only the tree experiment's seeds from a copied baseline run.
+    # selects only the tree experiment's seeds from any external baseline.
     expected, data = snapshot(root)
     tasks = {r['prompt_id']: r['subtask'] for r in expected}
     if len(tasks) != len(expected):
@@ -56,7 +56,7 @@ def export(root, output=None, quiet=False):
         # Atomically publish without replacing any concurrent export.
         os.link(staged, output)
     if not quiet:
-        baseline = 'included from baseline-source/' if 'nocache' in data else 'absent (tree methods only)'
+        baseline = 'included' if 'nocache' in data else 'absent (tree methods only)'
         print(f'Saved {output}: {len(fields["prompt_id"])} outcomes, '
               f'{len(present)}/{len(expected)} prompt/seed pairs with at least one answer; '
               f'nocache {baseline}.\n'

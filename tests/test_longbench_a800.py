@@ -123,6 +123,7 @@ class WorkflowTests(unittest.TestCase):
                 atomic_json(base/path, {})
             events = []
             with patch.object(control, 'execute_phase', side_effect=lambda b, r, p, s: events.append(p)), \
+                 patch.object(control, 'load', return_value=({'dataset': 'longbench-v2'}, {}, [row(0)])), \
                  patch.object(control, 'stage', return_value=({'scheduled_actions': SCHEDULE['primary']}, [row(0)])), \
                  patch.object(control, 'wait_extra', side_effect=lambda b: events.append('wait-extra')), \
                  patch('scripts.longbench_a800_report.report', side_effect=lambda *a, **k: events.append('complete-controls')), \
@@ -137,6 +138,7 @@ class WorkflowTests(unittest.TestCase):
             base = Path(tmp); (base/'primary').mkdir()
             atomic_json(base/'primary/protocol.json', {})
             with patch.object(control, 'execute_phase') as execute, \
+                 patch.object(control, 'load', return_value=({'dataset': 'longbench-v2'}, {}, [row(0)])), \
                  patch.object(control, 'stage', return_value=({'scheduled_actions': SCHEDULE['primary']}, [row(0)])), \
                  patch.object(control, 'wait_extra', side_effect=RuntimeError('failed')), \
                  patch.object(control.signal, 'signal'):
