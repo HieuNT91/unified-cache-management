@@ -3,11 +3,9 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 profile=tree-greedy2048
 generation=--greedy-2048
-if [[ $# == 3 && $3 == --treekv-qc ]]; then
-  profile=treekv-qc-greedy2048
-elif [[ $# == 3 && $3 == --treekv-qc-4096 ]]; then
-  profile=treekv-qc-greedy4096
-  generation=--greedy-4096
+if [[ $# == 3 && ( $3 == --greedy-2048 || $3 == --greedy-4096 ) ]]; then
+  generation=$3
+  profile=tree-prophetkv-greedy${generation##*-}
 elif [[ $# != 2 ]]; then
   echo "Usage: bash $0 a800|l20 start|configure|detach|resume|resume-seed0|status|status_same_count|stop" >&2
   exit 2
@@ -32,8 +30,8 @@ case "$2" in
     ;;
   start|configure|detach|resume|stop)
     method_args=()
-    if [[ $profile == treekv-qc-greedy* ]]; then
-      method_args=(--tree-method treekv_qc)
+    if [[ $profile == tree-prophetkv-greedy* ]]; then
+      method_args=(--tree-method tree-prophetkv)
       if [[ $generation == --greedy-2048 ]]; then
         method_args+=(--baseline-source "${BASELINE_DIR:?Set the original greedy run directory}")
         PREPARED_FROM=$BASELINE_DIR

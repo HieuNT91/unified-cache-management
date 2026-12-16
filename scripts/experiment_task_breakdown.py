@@ -157,10 +157,9 @@ def snapshot(base):
 
 def report(base, same_count=False):
     from runner.matched_status import match_records
-    from runner.tree_prophetkv import TREE_METHODS
     expected, data, source, copied = _snapshot(base)
-    tree_prefixes = tuple(method + '-' for method in TREE_METHODS)
-    has_tree = any(case.startswith(tree_prefixes) for case in data)
+    # Historical QC records keep their original method labels.
+    has_tree = any(case.startswith(('tree-prophetkv-', 'treekv_qc-')) for case in data)
     same_count = same_count or copied
     # Validate all committed metrics, including records outside the intersection.
     summaries = {case: aggregate(records, expected, {}, 'running') for case, records in data.items()}

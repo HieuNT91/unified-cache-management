@@ -95,9 +95,8 @@ class BaselineBreakdownTests(unittest.TestCase):
                 self.assertEqual(pins,{p:(file_hash(p),p.stat().st_mtime_ns) for p in pins})
 
     def test_external_baseline_full_and_matched_use_seed_zero(self):
-        from runner.tree_prophetkv import QC_METHOD
         with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)/'qc'
+            base = Path(temp)/'tree-seed0'
             target, baseline = fixture(base, dataset='longbench-v2')
             original = Path(temp)/'original-greedy'
             (base/'baseline-source').rename(original)
@@ -108,7 +107,7 @@ class BaselineBreakdownTests(unittest.TestCase):
             atomic_json(base/'settings.json', settings)
             plan = dict(report.read(base/'plan.json'), settings_sha256=file_hash(base/'settings.json'))
             atomic_json(base/'plan.json', plan)
-            definitions = actions([5, 20], QC_METHOD)
+            definitions = actions([5, 20])
             cases = [d['id'] for d in definitions]
             protocol = dict(target[1], **settings)
             protocol.update(actions=definitions, scheduled_actions=cases, plan_sha256=fingerprint(plan))

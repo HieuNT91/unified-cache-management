@@ -1,5 +1,5 @@
 """Tree-only collection identity; separate from router action inventories."""
-from runner.tree_prophetkv import METHOD, PROTOCOL, QC_METHOD, TREE_METHODS, protocol_for
+from runner.tree_prophetkv import METHOD, PROTOCOL
 
 SCHEMA = 'tree-prophetkv-thinking-collection-v1'
 RATIOS = (5, 20, 40, 60)
@@ -27,26 +27,27 @@ def runtime_sample(sample, protocol):
     return result
 
 
-def actions(percentages, method=METHOD):
-    if method not in TREE_METHODS:
-        raise ValueError(f'Unknown tree method: {method}')
+def actions(percentages):
     if (not percentages or len(set(percentages)) != len(percentages)
             or any(type(p) is not int or not 0 < p <= 100 for p in percentages)):
         raise ValueError('Expected distinct integer percentages in [1, 100]')
-    return [dict(id=f'{method}-{p}', method=method, ratio=p/100) for p in percentages]
+    return [dict(id=f'{METHOD}-{p}', method=METHOD, ratio=p/100) for p in percentages]
 
 
 def phases(protocol):
-    from runner.output_budget import GREEDY_PROTOCOL, GREEDY_4096_PROTOCOL
-    if protocol.get('generation_protocol') == GREEDY_4096_PROTOCOL:
-        return ['baseline', 'cached']
-    if protocol.get('tree_method') == QC_METHOD:
+    from runner.output_budget import GREEDY_CAPS, GREEDY_PROTOCOL
+    generation = protocol.get('generation_protocol')
+    if 'baseline_source' in protocol:
+        if generation != GREEDY_PROTOCOL:
+            raise ValueError('An external baseline requires the 2048-token greedy protocol')
         return ['cached']
-    return ['baseline', 'cached'] if protocol.get('generation_protocol') == GREEDY_PROTOCOL else ['cached']
+    return ['baseline', 'cached'] if generation in GREEDY_CAPS else ['cached']
 
 
 def scheduled_actions(protocol):
-    definitions = actions(protocol['percentages'], protocol.get('tree_method', METHOD))
+    if protocol.get('tree_method', METHOD) != METHOD:
+        raise ValueError('Expected a Tree-ProphetKV run')
+    definitions = actions(protocol['percentages'])
     if 'baseline' in protocol['phase_order']:
         definitions.insert(0, dict(id='nocache', method='baseline', ratio=None))
     return definitions
@@ -55,8 +56,7 @@ def scheduled_actions(protocol):
 def inventory(protocol):
     chunk_size(protocol)
     expected = scheduled_actions(protocol)
-    if (protocol.get('schema') != SCHEMA
-            or protocol.get('tree_protocol') != protocol_for(protocol.get('tree_method', METHOD))
+    if (protocol.get('schema') != SCHEMA or protocol.get('tree_protocol') != PROTOCOL
             or protocol.get('actions') != expected
             or protocol.get('scheduled_actions') != [a['id'] for a in expected]
             or protocol.get('phase_order') != phases(protocol)
@@ -77,7 +77,7 @@ def configure_engine(config, cache, protocol):
             connector['ucm_connector_config']['buffer_number'] = 1152
     extra['tree_f3'] = dict(protocol=PROTOCOL, cache_dir=str(cache), namespace=str(cache), readonly=False)
     for sparse in extra['ucm_sparse_config'].values():
-        sparse.update(method=protocol.get('tree_method', METHOD), ratio=min(protocol['percentages'])/100)
+        sparse.update(method=METHOD, ratio=min(protocol['percentages'])/100)
 
 
 def f3_snapshot(cache, samples):
