@@ -57,9 +57,8 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
         raise ValueError('Accepted answer seed/sequence changed')
     if result.get('answer_validation',PROBE_ANSWER_VALIDATION)!=mode:
         raise ValueError('Accepted answer validation mode changed')
-    group=row['ordinal']%len(protocol['groups'])
     if (result['prompt_id']!=row['id'] or result['method']!=case or result['input_sha256']!=row['sha256'] or
-            result['group']!=group or result['gpu_uuids']!=protocol['groups'][group] or not result['cache_immutable']):
+            not result['cache_immutable']):
         raise ValueError('Accepted identity mismatch')
     if enabled(protocol):
         from runner.layout import PROMPT_PROTOCOL
@@ -94,6 +93,10 @@ def accepted(root,case,row,protocol,prepared=None,full=False,*,seed=None):
         raise ValueError('Initialization evidence changed')
     initial=json.loads(relative(root,result['initialization']).read_text())
     if not initial.get('validated'):raise ValueError('Initialization was not validated')
+    from scripts.export_decode_analysis import expected_worker
+    group, devices = expected_worker(protocol, row, result, initial)
+    if result['group'] != group or result['gpu_uuids'] != devices:
+        raise ValueError('Accepted identity mismatch')
     if case=='probe':
         if result['internal_tokens']!=1 or len(result.get('artifacts',[]))!=tp:raise ValueError('Incomplete independent probe')
         if any(saved['files'].get(a['path'])!=a['sha256'] for a in result['artifacts']):raise ValueError('Unpinned attention')

@@ -92,6 +92,8 @@ class Engine:
         try:
             from scripts.router_control import code_hashes
             init=dict(model_load_seconds=time.perf_counter()-start,engine_config=cfg,execution_code=code_hashes())
+            if 'tree_assignment' in protocol:
+                init['tree_assignment'] = protocol['tree_assignment']
             init['setup']=self.llm.collective_rpc(setup);validate_initialization(init['setup'],self.profile,protocol.get('hardware_profile','server'),tp=self.tp)
             self.analyzer=OutputAnalyzer(self.llm.get_tokenizer())
             warmup_started=time.perf_counter()

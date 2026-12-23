@@ -159,7 +159,24 @@ def pending(protocol, rows, root, cases, only_seed=None):
                                   for c, seed in execution_pairs(protocol, cases, only_seed))]
 
 
-def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=None):
+def tree_execution(root, protocol, attempt, group, digest):
+    """Use the assignment pinned by the supervisor only for device selection and execution."""
+    from hashlib import sha256
+    from scripts.export_decode_analysis import validate_tree_assignment
+    if not re.fullmatch('[0-9a-f]{32}', attempt) or not 0 <= group < 4:
+        raise ValueError('Invalid A800 Tree worker')
+    path = root/'assignments'/f'{attempt}.json'
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError('Tree assignment changed before worker startup')
+    assignment = json.loads(raw)
+    validate_tree_assignment(protocol, assignment)
+    if assignment['attempt'] != attempt:
+        raise ValueError('Tree assignment belongs to another attempt')
+    return dict(protocol, groups=assignment['groups'], tree_assignment=assignment)
+
+
+def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=None, tree_assignment=None):
     from runner.corpus_runtime import Engine
     from runner.setups import check_environment
     target = 'features' if phase == 'features' else role
@@ -169,15 +186,20 @@ def worker(base, role, phase, attempt, group=0, *, stage_loader=None, only_seed=
     root = Path(base)/target
     cases = (['probe'] if phase == 'features' else ['nocache'] if phase == 'baseline'
              else [c for c in protocol['scheduled_actions'] if c != 'nocache'])
-    rows = ordered_rows(rows, protocol, group)
+    execution = protocol
+    if tree_assignment is not None:
+        if role != 'tree' or phase != 'cached' or only_seed is not None:
+            raise ValueError('A800 extension is only for cached Tree answers')
+        execution = tree_execution(root, protocol, attempt, group, tree_assignment)
+    rows = ordered_rows(rows, execution, group)
     remaining = pending(protocol, rows, root, cases, only_seed)
     if not remaining:
         return
-    if check_environment(protocol['tp']) != protocol['groups'][group]:
+    if check_environment(protocol['tp']) != execution['groups'][group]:
         raise ValueError('Worker GPU UUIDs differ from the frozen group')
     with (root/f'group{group}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        engine = Engine(root, protocol, group, 'baseline' if phase == 'baseline' else 'cached', attempt, remaining)
+        engine = Engine(root, execution, group, 'baseline' if phase == 'baseline' else 'cached', attempt, remaining)
         if protocol.get('naive_reuse'):
             from runner.naive_reuse import inventory
             definitions = inventory(protocol)
@@ -284,29 +306,50 @@ def worker_failure(receipt, code, reason=None):
                         'Inspect the worker error before resuming; the exit code alone does not identify the cause.')
 
 
-def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=None, entrypoint=None, only_seed=None):
+def execute_phase(base, role, phase, state, *, run_loader=None, stage_loader=None, entrypoint=None, only_seed=None,
+                  tree_groups=None):
     settings, _, _ = (run_loader or load)(base)
     if settings.get('naive_reuse') and phase != 'cached':
         raise ValueError('Naive reuse runs only its cached answer phase')
     target = 'features' if phase == 'features' else role
     protocol, rows = (stage_loader or stage)(base, target)
     cases = ['probe'] if phase == 'features' else ['nocache'] if phase == 'baseline' else [c for c in protocol['scheduled_actions'] if c != 'nocache']
-    if not pending(protocol, rows, base/target, cases, only_seed):
+    remaining = pending(protocol, rows, base/target, cases, only_seed)
+    if not remaining:
         engines_idle(base/target)
         return
     engines_idle(base/target); engines_idle(base/role)
-    atomic_json(base/target/'hardware.json', hardware(protocol))
-    cleanup_caches(base/target, protocol)
     children = []; attempt = uuid.uuid4().hex
+    execution = protocol
+    if tree_groups is not None:
+        if role != 'tree' or phase != 'cached' or only_seed is not None:
+            raise ValueError('resume8 requires a completed no-cache baseline. Use resume to finish it on GPUs 0-3.')
+        from scripts.export_decode_analysis import validate_tree_assignment
+        assignment = dict(schema='tree-a800-resume8-v1', plan_sha256=protocol['plan_sha256'],
+                          attempt=attempt, groups=tree_groups, ordinals=sorted(r['ordinal'] for r in remaining))
+        validate_tree_assignment(protocol, assignment)
+        execution = dict(protocol, groups=tree_groups, tree_assignment=assignment)
+        receipt_path = base/target/'assignments'/f'{attempt}.json'
+        freeze(receipt_path, assignment)
+        assignment_sha = file_hash(receipt_path)
+        atomic_json(receipt_path.with_suffix('.hardware.json'), hardware(execution))
+    else:
+        atomic_json(base/target/'hardware.json', hardware(protocol))
+    cleanup_caches(base/target, protocol)
     try:
-        for group, devices in enumerate(protocol['groups']):
-            subset = [r for r in rows if r['ordinal'] % len(protocol['groups']) == group]
-            if not pending(protocol, subset, base/target, cases, only_seed):
+        for group, devices in enumerate(execution['groups']):
+            if tree_groups is None:
+                subset = [r for r in rows if r['ordinal'] % len(protocol['groups']) == group]
+                if not pending(protocol, subset, base/target, cases, only_seed):
+                    continue
+            elif not ordered_rows(remaining, execution, group):
                 continue
             command = [sys.executable, '-u', str(Path(entrypoint or __file__).resolve()), 'worker', '--root', str(base),
                        '--role', role, '--phase', phase, '--attempt', attempt, '--group', str(group)]
             if only_seed is not None:
                 command.extend(['--only-seed', str(only_seed)])
+            if tree_groups is not None:
+                command.extend(['--tree-assignment', assignment_sha])
             log_path = base/role/f'{phase}-{attempt}-group{group}.log'
             with log_path.open('a') as log:
                 child = subprocess.Popen(command, cwd=ROOT, env=environment(','.join(devices)),
@@ -429,7 +472,8 @@ def supervise(base, role, cached_only=False):
             atomic_json(state_root/'supervisor.json', state)
 
 
-def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, entrypoint=None, only_seed=None):
+def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, entrypoint=None, only_seed=None,
+           tree_extra=None):
     (stage_loader or stage)(base, role)
     target = base/role
     with (target/'launch.lock').open('a') as lock:
@@ -446,6 +490,10 @@ def detach(base, role, resume=False, cached_only=False, *, stage_loader=None, en
             command.extend(['--only-seed', str(only_seed)])
         if cached_only:
             command.append('--cached-only')
+        if tree_extra is not None:
+            if role != 'tree' or not resume or cached_only or only_seed is not None:
+                raise ValueError('Additional devices require a full Tree resume')
+            command.extend(['--extra-devices', tree_extra])
         helper = '''import json,subprocess,sys
 c=json.load(sys.stdin)
 with open(c['log'],'a') as log:

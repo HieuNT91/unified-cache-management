@@ -148,7 +148,45 @@ def check_baseline(main, baseline, ids):
             require(row.get(key) == other.get(key), f'Baseline input differs: {pid} ({key})')
 
 
-def compact(record, row, stage, method, seed, include_token_ids):
+def validate_tree_assignment(protocol, assignment):
+    """Portable validation shared by the sampled Tree launcher and result readers."""
+    require(isinstance(assignment, dict) and assignment.get('schema') == 'tree-a800-resume8-v1'
+            and protocol.get('schema') == 'tree-prophetkv-thinking-collection-v1'
+            and protocol.get('dataset') == 'longbench-v2' and protocol.get('hardware_profile') == 'server'
+            and protocol.get('generation_protocol') == 'qwen3-thinking-4096-answer512-sampled-v1'
+            and protocol.get('tp') == 2 and protocol.get('answer_seeds') == list(range(8))
+            and valid_hash(protocol.get('plan_sha256')) and assignment.get('plan_sha256') == protocol['plan_sha256']
+            and isinstance(assignment.get('attempt'), str) and re.fullmatch('[0-9a-f]{32}', assignment['attempt']),
+            'Invalid A800 Tree execution identity')
+    groups = assignment.get('groups')
+    require(isinstance(groups, list) and len(groups) == 4 and groups[:2] == protocol['groups']
+            and all(isinstance(g, list) and len(g) == 2 for g in groups)
+            and all(isinstance(v, str) and re.fullmatch(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', v)
+                    for g in groups for v in g)
+            and len({v.lower() for g in groups for v in g}) == 8, 'Invalid A800 TP2 pairs')
+    ordinals = assignment.get('ordinals')
+    require(isinstance(ordinals, list) and ordinals and all(type(i) is int and 0 <= i < 503 for i in ordinals)
+            and ordinals == sorted(set(ordinals)), 'Invalid pending Tree ordinals')
+
+
+def expected_worker(protocol, row, record, initial):
+    """Only a hash-pinned eight-GPU session can override the original assignment."""
+    groups = protocol['groups']
+    if 'tree_assignment' not in initial:
+        group = row['ordinal'] % len(groups)
+    else:
+        assignment = initial['tree_assignment']
+        validate_tree_assignment(protocol, assignment)
+        groups = assignment['groups']
+        require(record['method'] in protocol['scheduled_actions'] and record['method'].startswith('tree-prophetkv-')
+                and row['ordinal'] in assignment['ordinals'], 'Unexpected method or prompt for resume8')
+        group = assignment['ordinals'].index(row['ordinal']) % len(groups)
+        session = f"sessions/cached-group{group}-{assignment['attempt']}/initialization.json"
+        require(record['initialization'] == session, 'Wrong A800 Tree worker session')
+    return group, groups[group]
+
+
+def compact(record, row, stage, method, seed, include_token_ids, initial=None):
     pid = row['id']
     require(record.get('prompt_id') == pid and record.get('method') == method
             and record.get('executed_action') == method
@@ -157,9 +195,8 @@ def compact(record, row, stage, method, seed, include_token_ids):
         require(type(record.get('seed')) is int and record['seed'] == seed
                 and record.get('sequence_id') == pid, f'Result seed mismatch: {pid}/{method}')
     protocol = stage['protocol']
-    groups = protocol['groups']
-    group = row['ordinal'] % len(groups)
-    require(record.get('group') == group and record.get('gpu_uuids') == groups[group]
+    group, devices = expected_worker(protocol, row, record, initial or {})
+    require(record.get('group') == group and record.get('gpu_uuids') == devices
             and record.get('cache_immutable') is True, f'Invalid worker/cache identity: {pid}')
     retired = record.get('retirement', [])
     require(sorted(r['rank'] for r in retired) == list(range(protocol['tp']))
@@ -310,7 +347,6 @@ def export(root, output=None, *, methods=None, seeds=None, question_ids=None,
                     require(valid_hash(result_sha), f'Missing result hash: {receipt_name}')
                     result_name = str(Path(receipt_name).parent / 'result.json')
                     record, _ = rd.read(result_name, result_sha, pin=False)
-                    value = compact(record, src['rows'][pid], stage, method, seed, include_token_ids)
                     initial_name = str(Path(stage['role']) / record['initialization'])
                     initial_sha = record['initialization_sha256']
                     require(valid_hash(initial_sha), 'Missing initialization hash')
@@ -320,6 +356,7 @@ def export(root, output=None, *, methods=None, seeds=None, question_ids=None,
                         initializations[key] = (initial, sha)
                     initial, sha = initializations[key]
                     require(sha == initial_sha and initial.get('validated') is True, 'Invalid initialization receipt')
+                    value = compact(record, src['rows'][pid], stage, method, seed, include_token_ids, initial)
                     if method == 'nocache':
                         require(record.get('num_cached_tokens') == 0
                                 and not initial['engine_config'].get('kv_transfer_config'), 'Invalid no-cache baseline')

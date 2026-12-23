@@ -355,20 +355,36 @@ def seed0_scope(settings):
         raise ValueError('resume-seed0 requires an existing greedy LongBench v2 run containing seed 0')
 
 
-def supervise(base, only_seed=None):
+def expanded_groups(settings, extra_devices):
+    """Only extend this sampled A800 run. Its original protocol owns groups 0 and 1."""
+    if (settings.get('schema') != SCHEMA or settings.get('dataset') != 'longbench-v2'
+            or settings.get('generation_protocol') != SAMPLED_PROTOCOL
+            or settings.get('hardware_profile') != 'server' or settings.get('tp') != 2
+            or settings.get('local_validation') or settings.get('local_subset')
+            or len(settings['groups']) != 2 or settings.get('answer_seeds') != list(range(8))
+            or settings.get('phase_order') != ['baseline', 'cached']):
+        raise ValueError('resume8 requires an existing four-GPU sampled LongBench v2 A800 run')
+    devices = ','.join(sum(settings['groups'], [])) + ',' + extra_devices
+    return control.resolve_groups(devices, 8, tp=2, query_inventory=False)
+
+
+def supervise(base, only_seed=None, extra_devices=None):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     with (base/ROLE/'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = dict(pid=os.getpid(), identity=control.identity(os.getpid()), state='running', role=ROLE, started_at=time.time())
+        if extra_devices is not None:
+            state['requested_gpus'] = 8
         atomic_json(base/ROLE/'supervisor.json', state)
         try:
             settings, plan, _ = load(base)
+            tree_groups = expanded_groups(settings, extra_devices) if extra_devices is not None else None
             if only_seed is not None:
                 seed0_scope(settings)
                 state['only_seed'] = only_seed
             for phase in settings['phase_order']:
                 control.execute_phase(base, ROLE, phase, state, run_loader=load, stage_loader=stage,
-                                      entrypoint=__file__, only_seed=only_seed)
+                                      entrypoint=__file__, only_seed=only_seed, tree_groups=tree_groups)
             if only_seed is not None:
                 # execute_phase verified every selected record and owned-engine exit.
                 freeze(base/ROLE/'complete-seed-0.json', dict(seed=0, owned_engines_exited=True,
@@ -412,6 +428,8 @@ def main():
         p.add_argument('--'+name, type=Path)
     p.add_argument('--dataset', choices=('ruler', 'longbench-v2'))
     p.add_argument('--devices', default='')
+    p.add_argument('--extra-devices', help='Four additional A800 UUIDs for sampled Tree resume only')
+    p.add_argument('--tree-assignment', help=argparse.SUPPRESS)
     p.add_argument('--tp', type=int, default=2)
     p.add_argument('--local-validation', action='store_true', help='Explicit TP4 RTX 4500 Ada test only; never a server default')
     p.add_argument('--validation-prompt-ids', nargs='+')
@@ -441,6 +459,10 @@ def main():
         raise ValueError('Coordinator must be CPU-only')
     if args.only_seed is not None and args.command not in ('worker', 'supervise'):
         p.error('Use resume-seed0 to select seed 0')
+    if args.extra_devices is not None and (args.command not in ('resume', 'supervise') or args.only_seed is not None):
+        p.error('Extra A800 devices are restricted to resume8')
+    if args.tree_assignment is not None and (args.command != 'worker' or args.phase != 'cached' or args.only_seed is not None):
+        p.error('Tree assignment requires a cached worker')
     if args.command in ('stop', 'resume-seed0', 'status', 'report', 'status-breakdown', 'status_same_count'):
         try:
             check_requested_profile(args)
@@ -453,15 +475,21 @@ def main():
     elif args.command in ('configure', 'start', 'detach', 'resume'):
         if any(getattr(args, k) is None for k in ('dataset', 'model', 'prepared', 'cache_root')):
             p.error('Launch requires dataset/model/prepared/cache-root (loaded from the launcher env)')
+        if args.extra_devices is not None:
+            if not args.sampled_4096 or args.dataset != 'longbench-v2' or not (args.root/'plan.json').is_file():
+                p.error('resume8 requires an existing sampled A800 experiment')
+            expanded_groups(read(args.root/'settings.json'), args.extra_devices)
         adopt(args)
         if args.command != 'configure':
-            control.detach(args.root, ROLE, resume=args.command == 'resume', stage_loader=stage, entrypoint=__file__)
+            control.detach(args.root, ROLE, resume=args.command == 'resume', stage_loader=stage, entrypoint=__file__,
+                           tree_extra=args.extra_devices)
     elif args.command == 'worker':
         if args.phase not in read(args.root/'settings.json')['phase_order'] or args.attempt is None:
             p.error('worker requires a scheduled --phase and --attempt')
-        control.worker(args.root, ROLE, args.phase, args.attempt, args.group, stage_loader=stage, only_seed=args.only_seed)
+        control.worker(args.root, ROLE, args.phase, args.attempt, args.group, stage_loader=stage,
+                       only_seed=args.only_seed, tree_assignment=args.tree_assignment)
     elif args.command == 'supervise':
-        supervise(args.root, only_seed=args.only_seed)
+        supervise(args.root, only_seed=args.only_seed, extra_devices=args.extra_devices)
     elif args.command == 'stop':
         from scripts.launcher_stop import stop
         stage(args.root, ROLE)
@@ -472,6 +500,15 @@ def main():
             text, _, _ = task_breakdown(args.root, same_count=args.command == 'status_same_count')
         except (OSError, ValueError, KeyError) as error:
             p.exit(1, f'Cannot report {args.root}: {error}\n')
+        supervisor = args.root/ROLE/'supervisor.json'
+        if args.sampled_4096 and args.dataset == 'longbench-v2' and supervisor.is_file():
+            saved = read(supervisor)
+            state = saved['state']
+            if state == 'running' and not control.alive(saved):
+                state = 'not running'
+            print(f"A800 supervisor {state} | requested {saved.get('requested_gpus', 4)} GPUs (TP2)")
+            if state == 'failed':
+                print(str(saved.get('error', 'See tree/supervisor.log')).split('\n', 1)[0])
         print(text, end='')
     else:
         report(args.root)

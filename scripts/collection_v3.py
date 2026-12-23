@@ -44,7 +44,14 @@ def declaration(dataset, answers, thinking=False):
 
 
 def ordered_rows(rows, protocol, group):
-    rows = [r for r in rows if r['ordinal'] % len(protocol['groups']) == group]
+    width = len(protocol['groups'])
+    if 'tree_assignment' in protocol:
+        # The supervisor froze the complete pending cohort before launching any
+        # worker. Never repartition as peers finish individual prompts.
+        assigned = set(protocol['tree_assignment']['ordinals'][group::width])
+        rows = [r for r in rows if r['ordinal'] in assigned]
+    else:
+        rows = [r for r in rows if r['ordinal'] % width == group]
     if not enabled(protocol):
         return rows
     # Fixed task order; round-robin queues retain each task's source ordinal order.

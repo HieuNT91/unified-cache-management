@@ -37,6 +37,49 @@ identities across all seven methods. This intersection is empty until all
 methods have at least one rollout in common. Use `stop` to pause and `resume`
 to continue from committed results.
 
+### Switching the sampled A800 run between four and eight GPUs
+
+The existing four-GPU run must have finished its 4,024 no-cache rollouts.
+Use the same checkout and experiment directory throughout. Stop the original
+supervisor before pulling the updated branch in that checkout.
+
+```bash
+RUN=/mnt/sde/jh/projects/unified-cache-management/.worktrees/tree-prophetkv-sampled4096-512-v1
+LAUNCH="$RUN/scripts/launcher/tree_prophetkv_sampled.sh"
+bash "$LAUNCH" a800 stop &&
+git -C "$RUN" pull --ff-only origin prophetkv/tp2-router-data
+```
+
+After the update, use the following command to resume on GPU pairs 0–1, 2–3,
+4–5 and 6–7. All requested UUIDs must be available at hardware preflight.
+
+```bash
+bash "$LAUNCH" a800 resume8
+```
+
+To release GPUs 4–7, stop the whole run and wait for the owned processes to
+exit before resuming on pairs 0–1 and 2–3. The original `resume` and `resume4`
+are equivalent on A800.
+
+```bash
+bash "$LAUNCH" a800 stop && bash "$LAUNCH" a800 resume4
+```
+
+To expand again, use `stop &&` followed by `resume8` with the same launcher.
+Use `status` or `status_same_count` in either mode. The supervisor runs in the
+background. The requested GPU count describes the latest launch. If fewer
+prompts remain than TP2 pairs, only pairs with work start an engine.
+
+The original settings, plan, devices and protocol stay unchanged. Each
+eight-GPU attempt records a snapshot of pending prompt ordinals under
+`tree/assignments/`. The four pairs take turns in ascending ordinal order.
+Each worker checks the snapshot hash and embeds its assignment in the engine
+initialization receipt referenced by every result. A four-GPU resume returns
+to the original two-way assignment, even if another pair started a prompt.
+An interrupted prompt rebuilds its temporary KV. Only missing method/seed
+answers are submitted. Work interrupted before publication can be repeated.
+Keep the updated checkout for all future resumes, reports and exports.
+
 ## Greedy sweeps on seed 0
 
 Use [tree_prophetkv_greedy.sh](../../scripts/launcher/tree_prophetkv_greedy.sh)

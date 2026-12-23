@@ -66,6 +66,25 @@ class LauncherStopTests(unittest.TestCase):
         # A second stop is harmless, including stale receipts for exited PIDs.
         control.stop(self.root, 'corpus_control.py')
 
+    def test_tree_stop_releases_four_pairs_then_two_in_the_same_directory(self):
+        state = self.root/'tree'
+        controller = 'tree_prophetkv_data.py'
+        self.write(state/'records/preserved.json', {'answer': 1})
+        for pairs in (4, 2):
+            supervisor, saved = self.launch(controller)
+            self.write(state/'supervisor.json', saved)
+            workers = []
+            for group in range(pairs):
+                worker, receipt = self.launch(controller, 'worker')
+                workers.append(worker)
+                self.write(state/f'processes/{pairs}-group{group}.json', receipt)
+            result = control.stop(self.root, controller, state)
+            self.assertTrue(result['owned_engines_exited'])
+            supervisor.wait(timeout=5)
+            for worker in workers:
+                worker.wait(timeout=5)
+            self.assertEqual(json.loads((state/'records/preserved.json').read_text()), {'answer': 1})
+
     def test_extension_stop_leaves_base_controller_and_receipts_untouched(self):
         base, base_saved = self.launch()
         self.write(self.root/'supervisor.json', base_saved)

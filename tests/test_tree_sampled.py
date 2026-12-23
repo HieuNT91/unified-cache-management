@@ -226,13 +226,25 @@ class SampledTests(unittest.TestCase):
                 lines = (ROOT/config).read_text().splitlines()
                 (root/config).write_text('\n'.join('PYTHON_BIN=/bin/echo' if line.startswith('PYTHON_BIN=')
                                                    else line for line in lines))
-                for cmd in ('configure', 'start', 'resume', 'stop', 'status', 'status_same_count'):
+                for cmd in ('configure', 'start', 'resume', 'resume4', 'resume8', 'stop', 'status', 'status_same_count'):
+                    if server == 'l20' and cmd in ('resume4', 'resume8'):
+                        rejected = subprocess.run(['bash', str(launcher/'tree_prophetkv_sampled.sh'), server, cmd],
+                                                  capture_output=True)
+                        self.assertEqual(rejected.returncode, 2)
+                        continue
                     args = subprocess.check_output(['bash', str(launcher/'tree_prophetkv_sampled.sh'), server, cmd],
                         env=dict(PATH=os.environ['PATH'], EXPERIMENT_DIR='/stale', UCM_ENV_FILE='/missing',
-                                 GPU_DEVICES='wrong', GPU_PRIMARY='wrong', ANSWER_SEEDS='42'), text=True).split()
+                                 GPU_DEVICES='wrong', GPU_PRIMARY='wrong', GPU_EXTRA='wrong', ANSWER_SEEDS='42'), text=True).split()
                     def value(key):
                         return args[args.index(key)+1]
-                    self.assertEqual(args[1], 'status-breakdown' if cmd == 'status' else cmd)
+                    expected = {'status':'status-breakdown', 'resume4':'resume', 'resume8':'resume'}
+                    self.assertEqual(args[1], expected.get(cmd, cmd))
+                    if cmd == 'resume8':
+                        devices = value('--devices') + ',' + value('--extra-devices')
+                        self.assertEqual(len(control.resolve_groups(devices, 8, query_inventory=False)), 4)
+                        self.assertTrue(value('--extra-devices').startswith('GPU-1d441d83-'))
+                    else:
+                        self.assertNotIn('--extra-devices', args)
                     self.assertIn('--sampled-4096', args)
                     self.assertIn('sampled4096-answer512', value('--root'))
                     self.assertIn('sampled4096-answer512', value('--cache-root'))
