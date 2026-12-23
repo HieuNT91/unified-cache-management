@@ -111,6 +111,59 @@ class ProfileTests(unittest.TestCase):
                 profile_of(bad)
 
 
+class NullMuTests(unittest.TestCase):
+    def test_committed_files(self):
+        """Every committed mu matches its profile; a profile without one is refused with the command that makes it."""
+        from runner.config import NULL_MU, null_mu_file
+        from runner.profiles import PROFILES
+        files = sorted(p.stem for p in NULL_MU.glob('*.pt'))
+        self.assertLessEqual({'llama-3.1-8b-instruct', 'qwen3-4b-instruct-2507'}, set(files))
+        for name in files:
+            mu = torch.load(null_mu_file(name), weights_only=True)['mu']
+            self.assertEqual((mu.dtype, mu.ndim, mu.shape[0]), (torch.float32, 3, PROFILES[name]['num_hidden_layers']))
+            self.assertTrue(torch.isfinite(mu).all())
+        with self.assertRaisesRegex(FileNotFoundError, 'calibrate_null_mu'):
+            null_mu_file('no-such-profile')
+
+    def test_calibration(self):
+        """The hooks average the pre-RoPE queries of every position after the skipped ones (Qwen3: after q_norm)."""
+        from runner.calibrate_null_mu import mean_queries, sequences
+        from transformers import LlamaConfig, LlamaModel, Qwen3Config, Qwen3Model
+        batches = sequences(lambda t: [ord(c) % 50 for c in t], ['abcdefgh'] * 9, tokens=20, seq=16, skip=4)
+        self.assertEqual([len(s) for s in batches], [16, 16])
+        with self.assertRaises(ValueError):
+            sequences(lambda t: [1] * len(t), ['short'], tokens=20, seq=16, skip=4)
+        kw = dict(vocab_size=50, hidden_size=32, intermediate_size=32, num_hidden_layers=2, num_attention_heads=4,
+                  num_key_value_heads=2)
+        for config, decoder in ((LlamaConfig(**kw), LlamaModel), (Qwen3Config(head_dim=16, **kw), Qwen3Model)):
+            torch.manual_seed(0)
+            inner = decoder(config).eval()
+            model = NS(config=config, model=inner, get_input_embeddings=inner.get_input_embeddings)
+            mu, count = mean_queries(model, batches, 4)
+            self.assertEqual(count, 24)
+            with torch.inference_mode():
+                a, rows = inner.layers[0].self_attn, []
+                for ids in batches:
+                    q = a.q_proj(inner.layers[0].input_layernorm(inner.embed_tokens(torch.tensor([ids]))))
+                    q = q.view(16, 4, -1)
+                    rows.append((a.q_norm(q) if hasattr(a, 'q_norm') else q)[4:])
+            torch.testing.assert_close(mu[0], torch.cat(rows).mean(0))
+
+    def test_rank_slice(self):
+        """Each tensor-parallel rank reads its own heads; a mu of another shape is refused."""
+        from runner.config import null_mu_file
+        from ucm.sparse.prophetkv import runtime
+        full = torch.load(null_mu_file('qwen3-4b-instruct-2507'), weights_only=True)['mu']
+        def sparse(heads, dim=128):
+            return NS(profile_name='qwen3-4b-instruct-2507',
+                      model=NS(layers=[NS(self_attn=NS(num_heads=heads, head_dim=dim))] * 36))
+        for rank in (0, 1):
+            with patch.object(runtime, 'tp_group', lambda: NS(world_size=2, rank_in_group=rank)):
+                self.assertTrue(torch.equal(runtime.null_mu(sparse(16), 'cpu'), full[:, rank * 16:(rank + 1) * 16]))
+                with self.assertRaises(RuntimeError):
+                    runtime.null_mu(sparse(32), 'cpu')
+
+
 class TreeBudgetTests(unittest.TestCase):
     def sparse(self, ratio, b, method='treekv'):
         tokens = list(range(b[-1]))

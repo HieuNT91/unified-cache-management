@@ -5,8 +5,9 @@
   treekv      probe from the first question token to the end of the prompt, with the first 4 tokens of every reused
               chunk recomputed in a local copy of the cache; need = tree_need(link strength, score); the same
               4 tokens per chunk are forced and counted inside the budget.
-  treekv_qc   treekv on a query-specific score: max(mean attention over the reader rows - attention of the first
-              reader row, 0), per context key; the first reader row has not read the question's content yet.
+  treekv_qc   treekv on a query-specific score, max(p - p_mu, 0) per context key: p = mean attention over the reader
+              rows, p_mu = the same attention when each reader's query is the head's mean query mu (generic text,
+              before RoPE) rotated to the reader's position.
   cacheblend  CacheBlend (YaoJiayi/CacheBlend, vllm_blend/vllm/attention/backends/xformers.py): every context token
               is recomputed at layer 0 and layer 1 (its fresh K/V replace the stale K/V of those two layers);
               score = squared L2 distance between fresh and stale layer-1 values, summed over heads and dims.
@@ -90,10 +91,11 @@ def setup(worker):
         return {'full': True}
     sparse = get_ucm_sparse()
     model = worker.model_runner.model.model
-    _, spec = profile_of(worker.vllm_config.model_config.hf_config)
+    name, spec = profile_of(worker.vllm_config.model_config.hf_config)
     if model.__class__.__name__ != spec['model_class'] or len(model.layers) != spec['num_hidden_layers']:
         raise RuntimeError(f"Model must be an unpartitioned {spec['model_class']} (TP supported, PP unsupported)")
     sparse.model = model
+    sparse.profile_name = name
     group = get_kv_transfer_group()
     connector = getattr(group, 'connector', group)
     sparse.connector = connector
@@ -164,6 +166,28 @@ def readers(sparse):
     return [p - b[-2] for p in rows]
 
 
+def null_mu(sparse, device):
+    """The model's mean pre-RoPE query, float32 [layers, heads, head_dim] (runner.calibrate_null_mu): the heads of this
+    TP rank, cached on the sparse object."""
+    if getattr(sparse, 'null_mu_heads', None) is None:
+        from runner.config import null_mu_file
+        mu = torch.load(null_mu_file(sparse.profile_name), map_location='cpu', weights_only=True)['mu']
+        a, group = sparse.model.layers[0].self_attn, tp_group()
+        if tuple(mu.shape) != (len(sparse.model.layers), a.num_heads * group.world_size, a.head_dim):
+            raise RuntimeError(f'Null mu {tuple(mu.shape)} does not match the model')
+        r = group.rank_in_group
+        sparse.null_mu_heads = mu[:, r * a.num_heads:(r + 1) * a.num_heads].to(device)
+    return sparse.null_mu_heads
+
+
+def mean_query(layer, mu, positions, dtype):
+    """mu of one layer [H, D] rotated to every given position: [n, H, D]."""
+    a, n = layer.self_attn, len(positions)
+    q = mu.to(dtype).reshape(1, -1).expand(n, -1).contiguous()
+    q, _ = a.rotary_emb(positions, q, torch.zeros(n, a.kv_size, device=q.device, dtype=dtype))
+    return q.reshape(n, a.num_heads, a.head_dim)
+
+
 @torch.inference_mode()
 def probe(sparse, query_budget=16384):
     """ProphetKV / TreeKV probe. The saved fresh suffix runs through every layer on the stale cache (attention over
@@ -196,7 +220,8 @@ def probe(sparse, query_budget=16384):
         z4 = torch.zeros(1, device=device, dtype=torch.int32)
     scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
     contrast = sparse.method == 'treekv_qc'
-    if contrast:  # attention of the first reader row, which has not read the question's content yet
+    if contrast:  # null reader: the mean query mu at every reader row's position
+        mus = null_mu(sparse, device)
         null_scores = torch.zeros(b[-2], device=device, dtype=torch.float32)
     blocks = sparse.attn_metadata.block_table[0].long()
     cp = torch.arange(b[-2], device=device)
@@ -239,7 +264,9 @@ def probe(sparse, query_budget=16384):
             scores.add_(layer_scores)
             del layer_scores
             if contrast:
-                null_scores.add_(context_importance(q[qp[:1]], ck))
+                for a in range(0, len(qp), query_budget):
+                    at = positions[qp[a:a + query_budget]]
+                    null_scores.add_(context_importance(mean_query(layer, mus[i], at, q.dtype), ck), alpha=len(at) / len(qp))
         full_k = torch.cat((ck, k)); full_v = torch.cat((cv, v))
         next_hidden, next_residual = [], []
         for a in range(0, n_suffix, query_budget):

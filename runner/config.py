@@ -7,8 +7,9 @@ Seven methods, each a fixed published (or our) algorithm with one knob, the reco
   treekv      ours: probe from the question to the end of the prompt (first 4 tokens of every reused chunk
               recomputed in the probe), min-Cartesian tree over construction-time link strength, need-based top-k
               with those 4 tokens counted inside the budget; question mask and RMASK during recomputation.
-  treekv_qc   ours, recommended: treekv with a query-specific probe score, max(mean over reader rows - first reader
-              row, 0); the first reader row (the first question token) has not read the question's content yet.
+  treekv_qc   ours, recommended: treekv with a query-specific probe score, max(p - p_mu, 0): p = mean attention of the
+              reader rows, p_mu = the same attention with every reader's query replaced by the model's mean query mu.
+              mu is computed once per model (runner.calibrate_null_mu) and read from runner/null_mu/PROFILE.pt.
   epic        EPIC / LegoLink (ICML'25) at a matched budget: the first tokens of every reused chunk, in proportion to
               its length (InfoFlow's 'EPIC (15%)' rule).
   infoflow    InfoFlow KV (ICML'26): the question probes the stale cache up to layer 25; top-k by the per-key L2 norm
@@ -16,12 +17,15 @@ Seven methods, each a fixed published (or our) algorithm with one knob, the reco
 Every cached method recomputes floor(ratio * eligible) context tokens, eligible = all reused context tokens
 (chunk 0, the exact prefix, is never reused). The fresh suffix is always computed.
 """
+from pathlib import Path
+
 from runner.profiles import PROFILES
 
 METHODS = ('full', 'prophetkv', 'cacheblend', 'treekv', 'treekv_qc', 'epic', 'infoflow')
-# treekv_qc is treekv whose probe score is query-specific: the mean attention over the reader rows minus the attention
-# of the first reader row (which has not read the question yet), clipped at 0. Everything else equals treekv.
+# treekv_qc is treekv whose probe score is query-specific: the mean attention over the reader rows minus what the
+# model's mean query attends from the same positions, clipped at 0. Everything else equals treekv.
 TREEKV = ('treekv', 'treekv_qc')
+NULL_MU = Path(__file__).resolve().parent / 'null_mu'  # mean query of every calibrated profile
 CACHED = METHODS[1:]
 BLOCK = 64
 # vLLM max_num_batched_tokens: scheduled positions per prefill step (chunked prefill, all methods).
@@ -39,6 +43,15 @@ def configurations(methods=METHODS, percentages=(10, 20, 30)):
     result = [dict(name='full', method='full', ratio=None)] if 'full' in methods else []
     return result + [dict(name=f'{m}-{p}', method=m, ratio=p / 100)
                      for m in methods if m != 'full' for p in percentages]
+
+
+def null_mu_file(profile):
+    """The calibrated mean query of a profile (treekv_qc)."""
+    path = NULL_MU / f'{profile}.pt'
+    if not path.is_file():
+        raise FileNotFoundError(f'treekv_qc needs {path}; create it once with: '
+                                f'python -m runner.calibrate_null_mu MODEL_DIR')
+    return path
 
 
 def engine_config(model, profile, cached, tp=1, memory=.9, cache_dir=None, window=None, transfer_buffers=None,

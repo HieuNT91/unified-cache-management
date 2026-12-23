@@ -17,7 +17,7 @@ import uuid
 
 from runner.common import (atomic_json, check_environment, file_hash, fingerprint, generate, manifest_entries,
                            retirement, runtime_identity, start_engine)
-from runner.config import CACHED, METHODS, TREEKV, VERSIONS, configurations, engine_config, validate_sample
+from runner.config import CACHED, METHODS, TREEKV, VERSIONS, configurations, engine_config, null_mu_file, validate_sample
 from runner.profiles import PROFILES, model_profile
 from runner.reporting import AggregationReporter, OutputAnalyzer, evaluation_metadata, score_answer
 
@@ -144,6 +144,8 @@ def load_inputs(args):
     args.identity_spec = dict(inputs=hashes, manifest=file_hash(args.manifest), model=config_hash,
                               runtime=runtime_identity(), tp=args.tp, configs=args.configs, window=args.window,
                               chunk_size=args.chunk_size, shards=args.shards)
+    if any(c['method'] == 'treekv_qc' for c in args.configs):
+        args.identity_spec['null_mu'] = file_hash(null_mu_file(args.profile))
     return expected, selected, fingerprint(args.identity_spec)
 
 

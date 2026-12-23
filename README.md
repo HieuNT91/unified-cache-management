@@ -11,7 +11,7 @@ Mọi method dùng chung engine, chung prompt token id, chung lịch chunked pre
 | `prophetkv` | ProphetKV: các hàng câu hỏi dò cache cũ qua mọi layer; top-k theo attention trung bình |
 | `cacheblend` | CacheBlend (code tác giả, `check_layers=[1]`): tính lại layer 0–1 cho mọi token; top-k theo độ lệch value layer 1 |
 | `treekv` | của ta: dò từ token câu hỏi đầu tiên tới hết prompt; cây Cartesian-min trên độ liên kết ghi lúc dựng chunk; top-k theo nhu cầu; 4 token đầu mỗi chunk (S4) bắt buộc và **tính trong ngân sách**; question mask + RMASK khi tính lại |
-| `treekv_qc` | **bản khuyến nghị**: `treekv` với điểm dò riêng theo câu hỏi, `max(trung bình attention các hàng đọc − attention của hàng đọc đầu tiên, 0)`; hàng đầu tiên (token câu hỏi đầu) chưa đọc nội dung câu hỏi nên là mốc "không câu hỏi". Phần còn lại giống hệt `treekv`, thêm ≈ 2–3% TTFT |
+| `treekv_qc` | **bản khuyến nghị**: `treekv` với điểm dò riêng theo câu hỏi, `max(p − p_μ, 0)`: `p` là attention trung bình của các hàng đọc, `p_μ` là attention tại đúng các vị trí đó khi thay query thật bằng **query trung bình μ** của model (mốc "không câu hỏi"). Phần còn lại giống hệt `treekv`. Cần file μ của model, xem [Bước sinh μ](#bước-sinh-μ-một-lần-cho-mỗi-model) |
 | `epic` | EPIC / LegoLink (ICML'25), cùng ngân sách: các token đầu mỗi chunk, chia theo độ dài chunk |
 | `infoflow` | InfoFlow KV (ICML'26, code tác giả): câu hỏi dò cache cũ tới layer 25; top-k theo chuẩn L2 attention layer 22–25 |
 
@@ -60,6 +60,33 @@ Profile được nhận từ `config.json` của checkpoint. `--max-model-len` �
 Bộ nhớ: Llama-8B ở 64K cần card ≥ 32 GB với TP1; LongBench v2 (≤ 114 688 token vào) cần ≥ 32 GB cho Qwen3-4B,
 và TP2 cho Llama-8B.
 
+## Bước sinh μ (một lần cho mỗi model)
+
+`treekv_qc` cần query trung bình μ của từng head ở từng layer. μ chỉ phụ thuộc model: không phụ thuộc benchmark,
+chunk size hay ngân sách, nên chỉ phải tính một lần trước khi chạy.
+
+| profile | file μ |
+|---|---|
+| `qwen3-4b-instruct-2507` | có sẵn trong repo |
+| `llama-3.1-8b-instruct` | có sẵn trong repo |
+| `qwen3-32b` | **chưa có, phải tự sinh** bằng lệnh dưới |
+
+```bash
+export PYTHONPATH=$PWD
+python -m runner.calibrate_null_mu MODEL                                   # CPU, float32
+python -m runner.calibrate_null_mu MODEL --device cuda --dtype bfloat16    # một GPU chứa đủ model
+python -m runner.calibrate_null_mu MODEL --device auto --dtype bfloat16    # chia nhiều GPU, cần `pip install accelerate`
+```
+
+- **Đầu vào:** `runner/null_mu/calibration_text.jsonl`, 1000 đoạn văn bản chung (định nghĩa và đầu vào của các tác vụ
+  Natural Instructions), không lấy từ benchmark nào ở đây. Lệnh ghép các đoạn, cắt thành 33 chuỗi 2048 token và chạy
+  model một lượt.
+- **Cách tính:** trung bình query (sau `q_norm` với Qwen3, trước RoPE) trên 66 528 token, bỏ 32 token đầu mỗi chuỗi.
+- **Đầu ra:** `runner/null_mu/<profile>.pt`, khoảng 0.5 MB với hai model có sẵn. Khi chạy, μ được xoay RoPE theo vị trí
+  của từng hàng đọc.
+- Thiếu file μ thì `run.sh sweep` có `treekv_qc` dừng ngay từ đầu và in ra lệnh cần chạy. Hash của file μ nằm trong định
+  danh sweep, nên các shard của một bảng phải dùng cùng một file.
+
 ## Chuẩn bị dữ liệu
 
 Layout "plain": không chèn dấu chunk; ranh giới là metadata. Ngữ cảnh kết thúc ở
@@ -104,12 +131,12 @@ Qwen3-4B-Instruct-2507 và Llama-3.1-8B-Instruct, chunk độc lập, cùng khun
 
 | bảng | full | treekv_qc | treekv | ProphetKV | InfoFlow |
 |---|---|---|---|---|---|
-| Qwen RULER 64K c512 | 90.2 | 82.4 / 85.6 / 87.1 | 75.2 / 83.0 / 86.0 | 63.7 / 65.8 / 69.6 | 64.0 / 68.3 / 71.4 |
-| Qwen HELMET RAG 32K | 62.7 | 35.4 / 44.2 / 46.9 | 25.4 / 36.9 / 43.1 | 31.9 / 41.9 / 44.2 | 29.2 / 35.8 / 41.5 |
-| Qwen LongBench 2Wiki/HotpotQA/MuSiQue | 42.4 | 40.6 / 41.1 / 42.8 | 36.6 / 39.5 / 41.5 | 38.4 / 40.8 / 41.2 | 39.5 / 41.5 / 42.4 |
-| Llama RULER 64K c512 | 85.3 | 74.1 / 78.6 / 80.8 | 73.6 / 78.9 / 80.1 | 50.4 / 60.1 / 65.1 | 42.6 / 51.5 / 59.6 |
-| Llama HELMET RAG 32K | 69.7 | 57.2 / 59.4 / 61.9 | 50.8 / 59.2 / 59.4 | 44.2 / 51.7 / 52.5 | 42.2 / 44.7 / 48.9 |
-| Llama LongBench v1 c512 | 50.6 | 49.1 / 48.9 / 48.9 | 47.4 / 48.2 / 48.0 | 46.6 / 47.8 / 48.5 | 46.5 / 47.8 / 48.2 |
+| Qwen RULER 64K c512 | 90.2 | 83.7 / 85.3 / 86.4 | 75.2 / 83.0 / 86.0 | 63.7 / 65.8 / 69.6 | 64.0 / 68.3 / 71.4 |
+| Qwen HELMET RAG 32K | 62.7 | 33.5 / 46.5 / 53.8 | 25.4 / 36.9 / 43.1 | 31.9 / 41.9 / 44.2 | 29.2 / 35.8 / 41.5 |
+| Qwen LongBench 2Wiki/HotpotQA/MuSiQue | 42.4 | 39.7 / 41.6 / 41.8 | 36.6 / 39.5 / 41.5 | 38.4 / 40.8 / 41.2 | 39.5 / 41.5 / 42.4 |
+| Llama RULER 64K c512 | 85.3 | 76.9 / 81.1 / 82.5 | 73.6 / 78.9 / 80.1 | 50.4 / 60.1 / 65.1 | 42.6 / 51.5 / 59.6 |
+| Llama HELMET RAG 32K | 69.7 | 52.8 / 58.6 / 62.8 | 50.8 / 59.2 / 59.4 | 44.2 / 51.7 / 52.5 | 42.2 / 44.7 / 48.9 |
+| Llama LongBench v1 c512 | 50.6 | 48.1 / 48.5 / 48.5 | 47.4 / 48.2 / 48.0 | 46.6 / 47.8 / 48.5 | 46.5 / 47.8 / 48.2 |
 
 ## Kiểm thử
 
