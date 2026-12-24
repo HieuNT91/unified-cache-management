@@ -130,6 +130,25 @@ def tree_need(s, u):
     return _tree_need_nb(S, np.asarray(u, dtype=np.float64), order)
 
 
+def tree_need_chunks(s, u, starts, heads):
+    """tree_need with a root that splits straight into its chunks: need(t) = max(u_t, mean of u over the whole reused
+    context, mean of u over every node of the chunk's own min-Cartesian tree that contains t). starts: the chunk
+    starts and the end, relative to s. The first `heads` tokens of every chunk are recomputed anyway: they are in no
+    node, in no mean, and get need 0."""
+    import numpy as np
+    u = np.asarray(u, dtype=np.float64); body = np.ones(len(u), bool); out = np.zeros(len(u))
+    for a, z in zip(starts[:-1], starts[1:]):
+        body[a:min(a + heads, z)] = False
+    if not body.any():
+        return out
+    root = u[body].mean()
+    for a, z in zip(starts[:-1], starts[1:]):
+        a = a + heads
+        if a < z:
+            out[a:z] = np.maximum(tree_need(s[a:z], u[a:z]), root)  # tree_need treats its first gap as -inf
+    return out
+
+
 import numba as _numba
 import numpy as _np
 

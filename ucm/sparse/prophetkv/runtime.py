@@ -7,7 +7,8 @@
               4 tokens per chunk are forced and counted inside the budget.
   treekv_qc   treekv on a query-specific score, max(p - p_mu, 0) per context key: p = mean attention over the reader
               rows, p_mu = the same attention when each reader's query is the head's mean query mu (generic text,
-              before RoPE) rotated to the reader's position.
+              before RoPE) rotated to the reader's position. Its tree splits straight into the chunks and leaves the
+              4 forced tokens of every chunk out of every mean (selection.tree_need_chunks).
   cacheblend  CacheBlend (YaoJiayi/CacheBlend, vllm_blend/vllm/attention/backends/xformers.py): every context token
               is recomputed at layer 0 and layer 1 (its fresh K/V replace the stale K/V of those two layers);
               score = squared L2 distance between fresh and stale layer-1 values, summed over heads and dims.
@@ -129,10 +130,11 @@ def forced_positions(b):
 
 def tree_selection(sparse, scores, b):
     """need(t) on the min-Cartesian tree of each chunk's construction-time link strength (selection.tree_need,
-    chunk starts are -inf gaps), u = probe scores normalised to sum 1. The budget floor(ratio * eligible) INCLUDES
-    the forced first S4 tokens of every reused chunk; the rest is filled by need (stable top-k)."""
+    chunk starts are -inf gaps; treekv_qc: selection.tree_need_chunks), u = probe scores normalised to sum 1. The
+    budget floor(ratio * eligible) INCLUDES the forced first S4 tokens of every reused chunk; the rest is filled by
+    need (stable top-k)."""
     import numpy as np
-    from .selection import tree_need
+    from .selection import tree_need, tree_need_chunks
     eligible = scores[b[1]:]
     t0 = time.perf_counter()
     store, tokens = getattr(sparse, 'link_store', {}), sparse.prompt_token_ids
@@ -143,7 +145,10 @@ def tree_selection(sparse, scores, b):
             raise RuntimeError('Missing construction-time link strength for a context chunk')
         s[a - b[1]:z - b[1]] = store[key]; s[a - b[1]] = -np.inf
     u = eligible.double().cpu().numpy(); u = u / max(u.sum(), 1e-30)
-    need = tree_need(s, u)
+    if sparse.method == 'treekv_qc':
+        need = tree_need_chunks(s, u, [x - b[1] for x in b[1:-1]], S4)
+    else:
+        need = tree_need(s, u)
     forced = forced_positions(b)
     count = math.floor(len(eligible) * sparse.ratio)
     if count < len(forced):

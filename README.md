@@ -11,7 +11,7 @@ Mọi method dùng chung engine, chung prompt token id, chung lịch chunked pre
 | `prophetkv` | ProphetKV: các hàng câu hỏi dò cache cũ qua mọi layer; top-k theo attention trung bình |
 | `cacheblend` | CacheBlend (code tác giả, `check_layers=[1]`): tính lại layer 0–1 cho mọi token; top-k theo độ lệch value layer 1 |
 | `treekv` | của ta: dò từ token câu hỏi đầu tiên tới hết prompt; cây Cartesian-min trên độ liên kết ghi lúc dựng chunk; top-k theo nhu cầu; 4 token đầu mỗi chunk (S4) bắt buộc và **tính trong ngân sách**; question mask + RMASK khi tính lại |
-| `treekv_qc` | **bản khuyến nghị**: `treekv` với điểm dò riêng theo câu hỏi, `max(p − p_μ, 0)`: `p` là attention trung bình của các hàng đọc, `p_μ` là attention tại đúng các vị trí đó khi thay query thật bằng **query trung bình μ** của model (mốc "không câu hỏi"). Phần còn lại giống hệt `treekv`. Cần file μ của model, xem [Bước sinh μ](#bước-sinh-μ-một-lần-cho-mỗi-model) |
+| `treekv_qc` | **bản khuyến nghị**: `treekv` với điểm dò riêng theo câu hỏi, `max(p − p_μ, 0)`: `p` là attention trung bình của các hàng đọc, `p_μ` là attention tại đúng các vị trí đó khi thay query thật bằng **query trung bình μ** của model (mốc "không câu hỏi"). Cây của `treekv_qc`: gốc chia thẳng ra các chunk, S4 không nằm trong trung bình của nút nào. Phần còn lại giống hệt `treekv`. Cần file μ của model, xem [Bước sinh μ](#bước-sinh-μ-một-lần-cho-mỗi-model) |
 | `epic` | EPIC / LegoLink (ICML'25), cùng ngân sách: các token đầu mỗi chunk, chia theo độ dài chunk |
 | `infoflow` | InfoFlow KV (ICML'26, code tác giả): câu hỏi dò cache cũ tới layer 25; top-k theo chuẩn L2 attention layer 22–25 |
 
@@ -131,12 +131,14 @@ Qwen3-4B-Instruct-2507 và Llama-3.1-8B-Instruct, chunk độc lập, cùng khun
 
 | bảng | full | treekv_qc | treekv | ProphetKV | InfoFlow |
 |---|---|---|---|---|---|
-| Qwen RULER 64K c512 | 90.2 | 83.7 / 85.3 / 86.4 | 75.2 / 83.0 / 86.0 | 63.7 / 65.8 / 69.6 | 64.0 / 68.3 / 71.4 |
-| Qwen HELMET RAG 32K | 62.7 | 33.5 / 46.5 / 53.8 | 25.4 / 36.9 / 43.1 | 31.9 / 41.9 / 44.2 | 29.2 / 35.8 / 41.5 |
-| Qwen LongBench 2Wiki/HotpotQA/MuSiQue | 42.4 | 39.7 / 41.6 / 41.8 | 36.6 / 39.5 / 41.5 | 38.4 / 40.8 / 41.2 | 39.5 / 41.5 / 42.4 |
-| Llama RULER 64K c512 | 85.3 | 76.9 / 81.1 / 82.5 | 73.6 / 78.9 / 80.1 | 50.4 / 60.1 / 65.1 | 42.6 / 51.5 / 59.6 |
-| Llama HELMET RAG 32K | 69.7 | 52.8 / 58.6 / 62.8 | 50.8 / 59.2 / 59.4 | 44.2 / 51.7 / 52.5 | 42.2 / 44.7 / 48.9 |
-| Llama LongBench v1 c512 | 50.6 | 48.1 / 48.5 / 48.5 | 47.4 / 48.2 / 48.0 | 46.6 / 47.8 / 48.5 | 46.5 / 47.8 / 48.2 |
+| Qwen RULER 64K c512 | 90.2 | 84.0 / 85.1 / 86.8 | 75.2 / 83.0 / 86.0 | 63.7 / 65.8 / 69.6 | 64.0 / 68.3 / 71.4 |
+| Qwen HELMET RAG 32K (\*) | 62.7 | 33.5 / 46.5 / 53.8 | 25.4 / 36.9 / 43.1 | 31.9 / 41.9 / 44.2 | 29.2 / 35.8 / 41.5 |
+| Qwen LongBench 2Wiki/HotpotQA/MuSiQue | 42.4 | 39.7 / 42.1 / 42.0 | 36.6 / 39.5 / 41.5 | 38.4 / 40.8 / 41.2 | 39.5 / 41.5 / 42.4 |
+| Llama RULER 64K c512 | 85.3 | 77.1 / 81.5 / 82.7 | 73.6 / 78.9 / 80.1 | 50.4 / 60.1 / 65.1 | 42.6 / 51.5 / 59.6 |
+| Llama HELMET RAG 32K (\*) | 69.7 | 52.8 / 58.6 / 62.8 | 50.8 / 59.2 / 59.4 | 44.2 / 51.7 / 52.5 | 42.2 / 44.7 / 48.9 |
+| Llama LongBench v1 c512 (\*) | 50.6 | 48.1 / 48.5 / 48.5 | 47.4 / 48.2 / 48.0 | 46.6 / 47.8 / 48.5 | 46.5 / 47.8 / 48.2 |
+
+(\*) Cột `treekv_qc` của bảng này đo với cây trước đó (chung cây với `treekv`).
 
 ## Kiểm thử
 

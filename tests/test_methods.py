@@ -171,15 +171,45 @@ class TreeBudgetTests(unittest.TestCase):
         return NS(method=method, ratio=ratio, link_store=store, prompt_token_ids=tokens)
 
     def test_selection_variants(self):
-        """On the same probe scores, treekv_qc selects exactly what treekv does (only the probe score differs)."""
+        """treekv_qc: stable top-k of tree_need_chunks over the forced chunk heads; treekv: of tree_need."""
         from ucm.sparse.prophetkv import runtime
+        from ucm.sparse.prophetkv.selection import tree_need, tree_need_chunks
         b = (0, 64, 128, 192, 256, 512)
         scores = torch.rand(256)
         with patch.object(runtime, 'tp_group', lambda: NS(world_size=1)):
-            base = runtime.tree_selection(self.sparse(.25, b), scores, b)
-            self.assertEqual(runtime.tree_selection(self.sparse(.25, b, 'treekv_qc'), scores, b)[1].tolist(),
-                             base[1].tolist())
-            self.assertEqual(len(base[1]), 48)
+            for method in ('treekv', 'treekv_qc'):
+                sparse = self.sparse(.25, b, method)
+                s = np.concatenate([sparse.link_store[hash(tuple(range(a, z)))] for a, z in ((64, 128), (128, 192), (192, 256))])
+                s[[0, 64, 128]] = -np.inf
+                u = scores[64:].double().numpy()
+                need = tree_need(s, u) if method == 'treekv' else tree_need_chunks(s, u, [0, 64, 128, 192], 4)
+                heads = {c + i for c in (0, 64, 128) for i in range(4)}
+                rest = [t for t in np.argsort(-need, kind='stable') if t not in heads][:48 - 12]
+                self.assertEqual(runtime.tree_selection(sparse, scores, b)[1].tolist(),
+                                 sorted(int(t) + 64 for t in heads | set(rest)))
+
+    def test_tree_need_chunks(self):
+        """The root splits straight into the chunks: no chunk inherits from its neighbours; chunk heads are in no mean."""
+        import numpy as np
+        from ucm.sparse.prophetkv.selection import tree_need_chunks
+        starts = [0, 8, 16, 24, 32]
+        s = np.full(32, .5); u = np.repeat([4., 0., 0., 10.], 8)
+        self.assertEqual(list(tree_need_chunks(s, u, starts, 0)[::8]), [4, 3.5, 3.5, 10])
+        for a in starts[:-1]: u[a:a + 4] = 1000
+        need = tree_need_chunks(s, u, starts, 4)
+        self.assertEqual(list(need[4::8]), [4, 3.5, 3.5, 10]); self.assertEqual(need[0], 0)
+        rng = np.random.default_rng(0); s = rng.random(32); u = rng.random(32)
+        body = np.ones(32, bool)
+        for a in starts[:-1]: body[a:a + 4] = False
+        def nodes(a, z):
+            yield a, z
+            if z - a > 1:
+                m = a + 1 + int(np.argmin(s[a + 1:z])); yield from nodes(a, m); yield from nodes(m, z)
+        want = np.zeros(32)
+        for a, z in zip(starts[:-1], starts[1:]):
+            for x, y in nodes(a + 4, z): want[x:y] = np.maximum(want[x:y], u[x:y].mean())
+        want[body] = np.maximum(want[body], u[body].mean())
+        np.testing.assert_allclose(tree_need_chunks(s, u, starts, 4), want, rtol=1e-12)
 
     def test_forced_tokens_are_inside_the_budget(self):
         from ucm.sparse.prophetkv import runtime
